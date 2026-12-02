@@ -1,0 +1,4 @@
+/target
+/data
+# Internal project documents stay on the local machine (the GitHub repo is public).
+/Claude Docs/

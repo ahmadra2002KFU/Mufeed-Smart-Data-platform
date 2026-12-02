@@ -1,0 +1,185 @@
+-- Smart Client Directory (دليل العملاء الذكي): main schema.
+-- Rules enforced by the database itself:
+--   * No table allows DELETE (triggers are created at startup by src/db.rs for every table).
+--   * memos and change_log are append-only (no UPDATE either).
+--   * Every INSERT/UPDATE on a business table writes a change_log row (triggers created at startup).
+-- Dates are UTC text: 'YYYY-MM-DD HH:MM:SS' (datetime('now')) or 'YYYY-MM-DD' (date('now')).
+
+PRAGMA foreign_keys = ON;
+
+-- Who is writing right now. The server sets this row inside every write transaction and clears
+-- it before commit, so change_log triggers know the actor and the source. A write made outside
+-- the server (for example the sqlite3 tool) is logged with actor NULL and source 'external'.
+CREATE TABLE IF NOT EXISTS write_context (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    actor_id INTEGER,
+    source   TEXT
+);
+INSERT OR IGNORE INTO write_context (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS users (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    mobile     TEXT,
+    role       TEXT NOT NULL DEFAULT 'user'
+               CHECK (role IN ('user', 'account_manager', 'crm', 'executive', 'admin')),
+    sector_id  INTEGER REFERENCES sectors(id),
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS sectors (
+    id                 INTEGER PRIMARY KEY,
+    name               TEXT NOT NULL UNIQUE,
+    sort_order         INTEGER NOT NULL,
+    account_manager_id INTEGER REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS entities (
+    id         INTEGER PRIMARY KEY,
+    sector_id  INTEGER NOT NULL REFERENCES sectors(id),
+    name       TEXT NOT NULL,
+    aliases    TEXT NOT NULL DEFAULT '',  -- other names, separated by comma, Arabic comma or new line
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS entities_sector ON entities(sector_id);
+
+-- One fixed list of job titles shared by every entity. Exactly one row is the "أخرى" (other) row.
+CREATE TABLE IF NOT EXISTS job_titles (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL,
+    is_other   INTEGER NOT NULL DEFAULT 0 CHECK (is_other IN (0, 1)),
+    active     INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS job_titles_one_other ON job_titles(is_other) WHERE is_other = 1;
+
+-- One permanent record per person. 'pending' is reserved for the Release 1 approval flow.
+CREATE TABLE IF NOT EXISTS persons (
+    id         INTEGER PRIMARY KEY,
+    name_ar    TEXT NOT NULL DEFAULT '',
+    name_en    TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('pending', 'active', 'archived')),
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (name_ar <> '' OR name_en <> '')
+);
+
+-- A person's job at an entity. A transfer closes the open row (ended_on) and opens a new one.
+-- department (الإدارة) lives here because it changes with a transfer.
+CREATE TABLE IF NOT EXISTS positions (
+    id           INTEGER PRIMARY KEY,
+    person_id    INTEGER NOT NULL REFERENCES persons(id),
+    entity_id    INTEGER NOT NULL REFERENCES entities(id),
+    job_title_id INTEGER NOT NULL REFERENCES job_titles(id),
+    title_other  TEXT NOT NULL DEFAULT '',  -- free text when the title is "أخرى"
+    department   TEXT NOT NULL DEFAULT '',
+    started_on   TEXT NOT NULL DEFAULT (date('now')),
+    ended_on     TEXT,
+    created_by   INTEGER REFERENCES users(id),
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS positions_one_open ON positions(person_id) WHERE ended_on IS NULL;
+CREATE INDEX IF NOT EXISTS positions_entity ON positions(entity_id);
+
+-- Mobile numbers and emails. An old value is closed (valid_to), never erased.
+-- Mobile values are stored as digits only, Saudi numbers as 9665XXXXXXXX. Emails in lower case.
+CREATE TABLE IF NOT EXISTS contacts (
+    id         INTEGER PRIMARY KEY,
+    person_id  INTEGER NOT NULL REFERENCES persons(id),
+    kind       TEXT NOT NULL CHECK (kind IN ('mobile', 'email')),
+    value      TEXT NOT NULL,
+    valid_from TEXT NOT NULL DEFAULT (datetime('now')),
+    valid_to   TEXT,
+    created_by INTEGER REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS contacts_person ON contacts(person_id);
+CREATE INDEX IF NOT EXISTS contacts_value ON contacts(kind, value) WHERE valid_to IS NULL;
+
+-- Internal memo: append-only notes with author and time.
+CREATE TABLE IF NOT EXISTS memos (
+    id         INTEGER PRIMARY KEY,
+    person_id  INTEGER NOT NULL REFERENCES persons(id),
+    body       TEXT NOT NULL CHECK (body <> ''),
+    author_id  INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS memos_person ON memos(person_id);
+
+CREATE TABLE IF NOT EXISTS transfer_requests (
+    id               INTEGER PRIMARY KEY,
+    person_id        INTEGER NOT NULL REFERENCES persons(id),
+    from_position_id INTEGER REFERENCES positions(id),
+    to_entity_id     INTEGER NOT NULL REFERENCES entities(id),
+    to_job_title_id  INTEGER NOT NULL REFERENCES job_titles(id),
+    to_title_other   TEXT NOT NULL DEFAULT '',
+    to_department    TEXT NOT NULL DEFAULT '',
+    note             TEXT NOT NULL DEFAULT '',
+    requested_by     INTEGER REFERENCES users(id),
+    requested_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    decided_by       INTEGER REFERENCES users(id),
+    decided_at       TEXT,
+    decision_note    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS transfer_requests_person ON transfer_requests(person_id);
+
+-- Business-development consultants (legally conditional module: test data only for now).
+-- Names must never be sent to users who are not authorised; the API only returns counts.
+CREATE TABLE IF NOT EXISTS consultants (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL,
+    contract_ref TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS consultant_links (
+    id            INTEGER PRIMARY KEY,
+    consultant_id INTEGER NOT NULL REFERENCES consultants(id),
+    person_id     INTEGER NOT NULL REFERENCES persons(id),
+    linked_by     INTEGER REFERENCES users(id),
+    linked_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    unlinked_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS consultant_links_person ON consultant_links(person_id);
+
+-- Permanent change log: who, when, which row, before and after. Append-only.
+CREATE TABLE IF NOT EXISTS change_log (
+    id         INTEGER PRIMARY KEY,
+    at         TEXT NOT NULL DEFAULT (datetime('now')),
+    actor_id   INTEGER,
+    source     TEXT NOT NULL,  -- grid | excel | manual | admin | transfer | external
+    table_name TEXT NOT NULL,
+    row_id     INTEGER NOT NULL,
+    action     TEXT NOT NULL CHECK (action IN ('insert', 'update')),
+    before     TEXT,           -- JSON of the row before the change (NULL for insert)
+    after      TEXT NOT NULL   -- JSON of the row after the change
+);
+CREATE INDEX IF NOT EXISTS change_log_row ON change_log(table_name, row_id);
+
+-- Reference data -----------------------------------------------------------------------------
+
+-- The 15 sectors from the requirements documents. Confirmed final by the user on 2026-12-02
+-- (they can still be renamed from the admin page).
+INSERT OR IGNORE INTO sectors (id, name, sort_order) VALUES
+    (1,  'الحكومة والخدمات العامة', 1),
+    (2,  'الثقافة والإعلام والترفيه والرياضة', 2),
+    (3,  'السياحة والضيافة', 3),
+    (4,  'العقارات والتشييد والتطوير العمراني', 4),
+    (5,  'المال والاستثمار والتأمين', 5),
+    (6,  'الطاقة والتعدين', 6),
+    (7,  'الصناعة والتصنيع', 7),
+    (8,  'التقنية والاتصالات', 8),
+    (9,  'التعليم والتدريب والبحث العلمي', 9),
+    (10, 'الصحة والرعاية الاجتماعية', 10),
+    (11, 'النقل والخدمات اللوجستية', 11),
+    (12, 'الزراعة والبيئة والمياه', 12),
+    (13, 'التجارة والتجزئة', 13),
+    (14, 'الخدمات المهنية والتجارية والمساندة', 14),
+    (15, 'الخدمات المجتمعية والدينية وغير الربحية', 15);
+
+-- The "other" job title must always exist; the real 4-5 titles are added from the admin page.
+INSERT OR IGNORE INTO job_titles (name, sort_order, is_other) VALUES ('أخرى', 99, 1);

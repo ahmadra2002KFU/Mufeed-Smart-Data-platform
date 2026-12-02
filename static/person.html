@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>الشخص — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div class="toolbar">
+    <div class="grow">
+      <h1 id="name">…</h1>
+      <div id="name-en" class="muted ltr"></div>
+    </div>
+    <span id="status"></span>
+    <button id="archive-btn" class="danger" hidden>أرشفة</button>
+    <button id="restore-btn" hidden>استعادة من الأرشيف</button>
+  </div>
+
+  <div class="panel">
+    <h2>البيانات الحالية</h2>
+    <div id="current"></div>
+    <p class="muted" style="font-size:13px">تعديل الاسم والجوال والبريد من <a href="grid.html#existing">الجدول</a>؛ القيمة القديمة تُغلق ولا تُمسح.
+      الجهة والمسمى والإدارة تتغير بطلب نقل (أسفل الصفحة). أسماء المستشارين تظهر للمخولين فقط، في إصدار لاحق.</p>
+  </div>
+
+  <div class="two">
+    <div class="panel">
+      <h2>المناصب</h2>
+      <div id="positions"></div>
+    </div>
+    <div class="panel">
+      <h2>وسائل التواصل</h2>
+      <div id="contacts"></div>
+    </div>
+  </div>
+
+  <div class="two">
+    <div class="panel">
+      <h2>المذكرة الداخلية</h2>
+      <p class="muted" style="font-size:13px">ملاحظات مهنية فقط. لا تُعدَّل بعد الحفظ؛ للتصحيح أضف ملاحظة جديدة.</p>
+      <textarea id="memo-body" placeholder="اكتب ملاحظة…"></textarea>
+      <div class="toolbar" style="margin-top:8px"><button id="memo-add" class="primary">إضافة ملاحظة</button></div>
+      <div id="memos"></div>
+    </div>
+    <div class="panel">
+      <h2>طلب نقل</h2>
+      <div id="transfer-pending"></div>
+      <div id="transfer-form">
+        <div class="form-row">
+          <label>القطاع <select id="t-sector"></select></label>
+          <label>الجهة الجديدة <select id="t-entity"></select></label>
+        </div>
+        <div class="form-row" style="margin-top:8px">
+          <label>المسمى <select id="t-title"></select></label>
+          <label id="t-other-wrap" hidden>المسمى (أخرى) <input id="t-other"></label>
+          <label>الإدارة <input id="t-dept"></label>
+        </div>
+        <label class="muted" style="display:block;margin-top:8px;font-size:13px">ملاحظة <textarea id="t-note" style="min-height:50px"></textarea></label>
+        <div class="toolbar" style="margin-top:8px"><button id="t-send" class="primary">إرسال طلب النقل</button></div>
+      </div>
+      <h3 style="margin-top:12px">طلبات النقل</h3>
+      <div id="transfers"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>سجل التغييرات</h2>
+    <div id="log"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("");
+const id = param("id");
+let meta;
+const statusKind = (s) => (s === "approved" || s === "active" ? "ok" : s === "rejected" || s === "archived" ? "bad" : "warn");
+const titleOf = (name, isOther, other) => (isOther && other ? `${name}: ${other}` : name);
+
+// ---- sheets (built once, filled by load()) ------------------------------------------------
+const current = sheet("#current", {
+  title: "البيانات الحالية",
+  columnDefaults: { headerFilter: false },
+  columns: [
+    { title: "رقم السجل", field: "id", minWidth: 95 },
+    { title: "الاسم بالعربية", field: "name_ar", minWidth: 150 },
+    { title: "الاسم بالإنجليزية", field: "name_en", minWidth: 130 },
+    { title: "القطاع", field: "sector", minWidth: 140 },
+    { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 150 },
+    { title: "الإدارة", field: "department", minWidth: 110 },
+    { title: "المسمى", field: "title", minWidth: 130 },
+    { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
+    { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
+    { title: "المستشارون", field: "consultants", minWidth: 105 },
+    { title: "الحالة", field: "status_label", formatter: badgeCell((r) => statusKind(r.status)), minWidth: 110 },
+    { title: "تاريخ الإضافة", field: "created_text", minWidth: 140 },
+    { title: "أضافه", field: "created_by", minWidth: 120 },
+  ],
+});
+
+const positions = sheet("#positions", {
+  title: "المناصب",
+  columns: [
+    { title: "الحالة", field: "state_label", formatter: badgeCell((r) => (r.ended_on ? "" : "ok")), minWidth: 95 },
+    { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 150 },
+    { title: "القطاع", field: "sector", minWidth: 130 },
+    { title: "المسمى", field: "title_text", minWidth: 130 },
+    { title: "الإدارة", field: "department", minWidth: 100 },
+    { title: "من", field: "started_on", minWidth: 110 },
+    { title: "إلى", field: "ended_on", minWidth: 110 },
+  ],
+});
+
+const contacts = sheet("#contacts", {
+  title: "وسائل التواصل",
+  rowFormatter: (row) => row.getElement().classList.toggle("row-old", !!row.getData().valid_to),
+  columns: [
+    { title: "النوع", field: "kind_label", minWidth: 80 },
+    { title: "القيمة", field: "value_display", formatter: ltrCell, minWidth: 170 },
+    { title: "الحالة", field: "state_label", minWidth: 90 },
+    { title: "ساري من", field: "from_text", minWidth: 140 },
+    { title: "أُغلق في", field: "to_text", minWidth: 140 },
+  ],
+});
+
+const memos = sheet("#memos", {
+  title: "المذكرة الداخلية",
+  placeholder: "لا توجد ملاحظات.",
+  columns: [
+    { title: "التاريخ", field: "created_text", minWidth: 140 },
+    { title: "الكاتب", field: "author_text", minWidth: 130 },
+    { title: "الملاحظة", field: "body", formatter: "textarea", minWidth: 240 },
+  ],
+});
+
+const transfers = sheet("#transfers", {
+  title: "طلبات النقل",
+  placeholder: "لا توجد طلبات.",
+  columns: [
+    { title: "الحالة", field: "status_label", formatter: badgeCell((r) => statusKind(r.status)), minWidth: 130 },
+    { title: "إلى الجهة", field: "to_entity", minWidth: 150 },
+    { title: "المسمى", field: "to_title_text", minWidth: 130 },
+    { title: "الإدارة", field: "to_department", minWidth: 100 },
+    { title: "ملاحظة", field: "note", minWidth: 120 },
+    { title: "طلبه", field: "requested_by", minWidth: 110 },
+    { title: "تاريخ الطلب", field: "requested_text", minWidth: 140 },
+    { title: "قرّره", field: "decided_by", minWidth: 110 },
+    { title: "تاريخ القرار", field: "decided_text", minWidth: 140 },
+    { title: "ملاحظة القرار", field: "decision_note", minWidth: 120 },
+  ],
+});
+
+const log = sheet("#log", {
+  title: "سجل التغييرات",
+  placeholder: "لا يوجد.",
+  columns: [
+    { title: "الوقت", field: "at_text", minWidth: 140 },
+    { title: "بواسطة", field: "actor_text", minWidth: 120 },
+    { title: "المصدر", field: "source_label", minWidth: 110 },
+    { title: "السجل", field: "table_label", minWidth: 110 },
+    { title: "العملية", field: "action_label", minWidth: 90 },
+    {
+      title: "التغيير", field: "change_text", minWidth: 320,
+      formatter: (cell) => `<div class="wrap">${cell.getRow().getData().change_html}</div>`,
+    },
+  ],
+});
+
+// ---- data ---------------------------------------------------------------------------------
+async function load() {
+  meta = await loadMeta(true);
+  const d = await api("GET", `/api/persons/${id}`);
+  const p = d.person;
+  document.title = `${personName(p)} — دليل العملاء الذكي`;
+  $("#name").textContent = personName(p);
+  $("#name-en").textContent = p.name_ar ? p.name_en : "";
+  $("#status").innerHTML = p.status === "archived" ? `<span class="badge bad">مؤرشف</span>` : "";
+  $("#archive-btn").hidden = p.status !== "active";
+  $("#restore-btn").hidden = p.status !== "archived";
+
+  await current.replaceData([{
+    ...d.current,
+    mobile_display: fmtMobile(d.current.mobile),
+    consultants: d.consultant_count,
+    status_label: LABELS.status[p.status] ?? p.status,
+    created_text: fmtDate(p.created_at),
+    created_by: p.created_by || "",
+  }]);
+
+  await positions.replaceData(d.positions.map((pos) => ({
+    ...pos,
+    state_label: pos.ended_on ? "سابق" : "الحالي",
+    title_text: titleOf(pos.job_title, pos.is_other, pos.title_other),
+  })));
+
+  await contacts.replaceData(d.contacts.map((c) => ({
+    ...c,
+    kind_label: LABELS.kinds[c.kind] ?? c.kind,
+    value_display: c.kind === "mobile" ? fmtMobile(c.value) : c.value,
+    state_label: c.valid_to ? "مغلق" : "سارٍ",
+    from_text: fmtDate(c.valid_from),
+    to_text: fmtDate(c.valid_to),
+  })));
+
+  await memos.replaceData(d.memos.map((m) => ({ ...m, created_text: fmtDate(m.created_at), author_text: m.author || "غير معروف" })));
+
+  const pending = d.transfers.find((t) => t.status === "pending");
+  $("#transfer-form").hidden = !!pending || p.status !== "active";
+  $("#transfer-pending").innerHTML = pending
+    ? `<p><span class="badge warn">بانتظار الاعتماد</span> إلى ${esc(pending.to_entity)} — ${esc(pending.to_title_other || pending.to_title)}.
+       يُعتمد من <a href="admin.html">لوحة الإدارة</a>.</p>` : "";
+  await transfers.replaceData(d.transfers.map((t) => ({
+    ...t,
+    status_label: LABELS.status[t.status] ?? t.status,
+    to_title_text: t.to_title_other ? `${t.to_title}: ${t.to_title_other}` : t.to_title,
+    requested_text: fmtDate(t.requested_at),
+    decided_text: fmtDate(t.decided_at),
+  })));
+
+  await log.replaceData(d.log.map((l) => {
+    const parts = describeChange(l, meta);
+    return {
+      ...l,
+      at_text: fmtDate(l.at),
+      actor_text: l.actor || "—",
+      source_label: LABELS.sources[l.source] ?? l.source,
+      table_label: LABELS.tables[l.table_name] ?? l.table_name,
+      action_label: l.action === "insert" ? "إضافة" : "تعديل",
+      change_text: changeText(parts),
+      change_html: changeHtml(parts),
+    };
+  }));
+}
+
+// ---- forms and actions --------------------------------------------------------------------
+function fillTransferForm() {
+  const sectorSel = $("#t-sector");
+  sectorSel.innerHTML = meta.sectors.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  const fillEntities = () => {
+    const list = meta.entities.filter((e) => e.status === "active" && String(e.sector_id) === sectorSel.value);
+    $("#t-entity").innerHTML = list.length ? list.map((e) => `<option value="${e.id}">${esc(e.name)}</option>`).join("")
+      : `<option value="">لا جهات في هذا القطاع</option>`;
+  };
+  sectorSel.onchange = fillEntities;
+  fillEntities();
+  $("#t-title").innerHTML = meta.titles.filter((t) => t.active).map((t) => `<option value="${t.id}" data-other="${t.is_other}">${esc(t.name)}</option>`).join("");
+  $("#t-title").onchange = () => { $("#t-other-wrap").hidden = $("#t-title").selectedOptions[0]?.dataset.other !== "1"; };
+  $("#t-title").onchange();
+}
+
+$("#memo-add").onclick = async () => {
+  try {
+    await api("POST", `/api/persons/${id}/memos`, { body: $("#memo-body").value });
+    $("#memo-body").value = "";
+    toast("أُضيفت الملاحظة");
+    load();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#t-send").onclick = async () => {
+  try {
+    await api("POST", `/api/persons/${id}/transfers`, {
+      entity_id: Number($("#t-entity").value), job_title_id: Number($("#t-title").value),
+      title_other: $("#t-other").value, department: $("#t-dept").value, note: $("#t-note").value,
+    });
+    toast("أُرسل طلب النقل؛ ينتظر الاعتماد");
+    load();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#archive-btn").onclick = async () => {
+  if (!confirm("أرشفة هذا الشخص؟ سيختفي من البحث والجدول، ويبقى سجله كاملًا ويمكن استعادته.")) return;
+  try { await api("POST", `/api/persons/${id}/archive`); toast("تمت الأرشفة"); load(); } catch (e) { toast(e.message, true); }
+};
+$("#restore-btn").onclick = async () => {
+  try { await api("POST", `/api/persons/${id}/restore`); toast("تمت الاستعادة"); load(); } catch (e) { toast(e.message, true); }
+};
+
+// Every sheet must be built before data goes in.
+Promise.all([current, positions, contacts, memos, transfers, log].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
+  .then(load)
+  .then(fillTransferForm)
+  .catch((e) => toast(e.message, true));
+</script>
+</body>
+</html>

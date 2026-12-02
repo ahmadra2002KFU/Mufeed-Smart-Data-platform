@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>الجهة — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <p class="muted"><a href="index.html">القطاعات</a> / <a id="sector-link"></a></p>
+  <h1 id="title">…</h1>
+  <p class="sub" id="summary"></p>
+  <div class="panel">
+    <h2>المسميات والأشخاص</h2>
+    <div id="people"></div>
+    <p class="muted" style="font-size:13px">كل مسمى ثابت يظهر في صف حتى لو لم يشغله أحد (صف رمادي).</p>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("");
+
+// One row per person under each fixed title, and one grey row for each title nobody holds.
+// People under «أخرى» and under a title that was later deactivated come after the fixed titles.
+function buildRows(d) {
+  const rows = [];
+  const person = (p, title) => ({
+    ...p, row_key: `p${p.id}`, title_text: title, mobile_display: fmtMobile(p.mobile), vacant: false,
+  });
+  for (const t of d.titles.filter((t) => !t.is_other)) {
+    const people = d.persons.filter((p) => p.job_title_id === t.id);
+    if (people.length === 0) rows.push({ row_key: `t${t.id}`, title_text: t.name, vacant: true });
+    for (const p of people) rows.push(person(p, t.name));
+  }
+  const fixedIds = new Set(d.titles.filter((t) => !t.is_other).map((t) => t.id));
+  for (const p of d.persons.filter((p) => !fixedIds.has(p.job_title_id))) {
+    rows.push(person(p, p.title_other ? `${p.job_title}: ${p.title_other}` : p.job_title));
+  }
+  return rows;
+}
+
+(async () => {
+  try {
+    const d = await api("GET", `/api/entities/${param("id")}`);
+    document.title = `${d.entity.name} — دليل العملاء الذكي`;
+    $("#title").textContent = d.entity.name;
+    $("#sector-link").textContent = d.entity.sector;
+    $("#sector-link").href = `sector.html?id=${d.entity.sector_id}`;
+    const rows = buildRows(d);
+    const fixed = d.titles.filter((t) => !t.is_other).length;
+    const vacant = rows.filter((r) => r.vacant).length;
+    $("#summary").textContent = [
+      d.entity.aliases ? `أسماء أخرى: ${d.entity.aliases}` : "",
+      `${d.persons.length} شخص`,
+      `${fixed - vacant} من ${fixed} مسميات مشغولة`,
+      d.entity.status === "archived" ? "(جهة مؤرشفة)" : "",
+    ].filter(Boolean).join(" · ");
+    const personLink = linkCell((r) => `person.html?id=${r.id}`);
+    sheet("#people", {
+      title: d.entity.name,
+      index: "row_key",
+      data: rows,
+      rowFormatter: (row) => row.getElement().classList.toggle("row-vacant", row.getData().vacant),
+      columns: [
+        { title: "المسمى", field: "title_text", minWidth: 170 },
+        {
+          title: "الاسم بالعربية", field: "name_ar", minWidth: 160,
+          formatter: (cell) => (cell.getRow().getData().vacant ? `<span class="empty">لا يوجد أحد</span>` : personLink(cell)),
+        },
+        { title: "الاسم بالإنجليزية", field: "name_en", formatter: personLink, minWidth: 130 },
+        { title: "الإدارة", field: "department", minWidth: 120 },
+        { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
+        { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
+      ],
+    });
+  } catch (e) { toast(e.message, true); }
+})();
+</script>
+</body>
+</html>

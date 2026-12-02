@@ -1,0 +1,290 @@
+// Shared helpers for every page: API calls, header, formatting, labels.
+
+const $ = (sel, el = document) => el.querySelector(sel);
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function param(name) {
+  return new URLSearchParams(location.search).get(name);
+}
+
+// The prototype has no login: the chosen test user is remembered in this browser only.
+function currentUser() {
+  try { return localStorage.getItem("userId") || ""; } catch { return ""; }
+}
+
+async function api(method, url, body) {
+  const headers = {};
+  const uid = currentUser();
+  if (uid) headers["X-User-Id"] = uid;
+  let payload;
+  if (body instanceof ArrayBuffer || body instanceof Blob) {
+    payload = body;
+    headers["Content-Type"] = "application/octet-stream";
+  } else if (body !== undefined) {
+    payload = JSON.stringify(body);
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(url, { method, headers, body: payload });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `خطأ ${res.status}`);
+  return data;
+}
+
+function toast(msg, bad = false) {
+  let t = $("#toast");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "toast";
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.className = ""), bad ? 6000 : 3500);
+}
+
+// Dates from the server are UTC: "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD".
+// Shown as "YYYY-MM-DD HH:MM" in local time: the form Excel users know, and it sorts correctly.
+function fmtDate(s) {
+  if (!s) return "";
+  if (s.length <= 10) return s;
+  const d = new Date(s.replace(" ", "T") + "Z");
+  const two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+// Stored mobiles are digits (Saudi: 9665XXXXXXXX). Shown in the local form people use.
+function fmtMobile(v) {
+  if (!v) return "";
+  if (v.length === 12 && v.startsWith("966")) return "0" + v.slice(3);
+  return "+" + v;
+}
+
+function personName(p) {
+  return p.name_ar || p.name_en || "—";
+}
+
+const LABELS = {
+  roles: { user: "مستخدم", account_manager: "مدير حساب", crm: "فريق CRM", executive: "الإدارة التنفيذية", admin: "مدير المنصة" },
+  sources: { grid: "الجدول", excel: "ملف Excel", manual: "يدوي", admin: "لوحة الإدارة", transfer: "اعتماد نقل", seed: "بيانات تجريبية", external: "خارج النظام" },
+  tables: { persons: "بيانات الشخص", positions: "المنصب", contacts: "وسيلة تواصل", memos: "مذكرة", transfer_requests: "طلب نقل" },
+  fields: {
+    name_ar: "الاسم بالعربية", name_en: "الاسم بالإنجليزية", status: "الحالة", entity_id: "الجهة", job_title_id: "المسمى",
+    title_other: "المسمى (أخرى)", department: "الإدارة", started_on: "من", ended_on: "إلى", kind: "النوع", value: "القيمة",
+    valid_from: "ساري من", valid_to: "ساري إلى", body: "النص", to_entity_id: "الجهة الجديدة", to_job_title_id: "المسمى الجديد",
+    to_title_other: "المسمى (أخرى)", to_department: "الإدارة الجديدة", note: "ملاحظة", decision_note: "ملاحظة القرار",
+    decided_at: "تاريخ القرار",
+  },
+  status: { active: "نشط", archived: "مؤرشف", pending: "بانتظار الاعتماد", approved: "معتمد", rejected: "مرفوض" },
+  kinds: { mobile: "جوال", email: "بريد" },
+};
+
+const NAV = [
+  ["index.html", "الرئيسية والبحث"],
+  ["grid.html", "الجدول والإدخال"],
+  ["admin.html", "لوحة الإدارة"],
+];
+
+let META = null;
+async function loadMeta(force = false) {
+  if (!META || force) META = await api("GET", "/api/meta");
+  return META;
+}
+
+async function renderHeader(active) {
+  const header = document.createElement("header");
+  header.className = "top";
+  // Same title block as the project documents: name on the right, Mufeed logo on the left.
+  header.innerHTML = `
+    <a class="brand" href="index.html"><small>شركة مفيد · منصة داخلية</small><b>دليل العملاء الذكي</b></a>
+    <nav>${NAV.map(([href, label]) => `<a href="${href}" class="${href === active ? "active" : ""}">${label}</a>`).join("")}</nav>
+    <label>المستخدم الحالي <select id="user-pick"><option value="">— بدون —</option></select></label>
+    <a class="logo" href="index.html" title="مفيد"><img src="logo.png" alt="مفيد MUFEED"></a>`;
+  const note = document.createElement("div");
+  note.className = "proto-note";
+  note.textContent = "نموذج أولي: بيانات تجريبية، ودون تسجيل دخول أو صلاحيات. اختيار المستخدم يحدد اسم من يُسجَّل في سجل التغييرات فقط.";
+  document.body.prepend(header, note);
+  const footer = document.createElement("footer");
+  footer.className = "foot";
+  footer.textContent = "شركة مفيد · دليل العملاء الذكي · نموذج أولي";
+  document.body.append(footer);
+  try {
+    const meta = await loadMeta();
+    const pick = $("#user-pick");
+    for (const u of meta.users.filter((u) => u.status === "active")) {
+      pick.insertAdjacentHTML("beforeend", `<option value="${u.id}">${esc(u.name)}</option>`);
+    }
+    pick.value = currentUser();
+    pick.addEventListener("change", () => {
+      try { localStorage.setItem("userId", pick.value); } catch { /* private mode: not remembered */ }
+    });
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// Turns a change_log row into readable parts: [{ label, from?, to }].
+// changeText() gives plain text (cell value: copy, filter, download); changeHtml() shows the
+// same text with each value isolated (<bdi>) so dates, numbers and emails keep their order.
+function describeChange(entry, meta) {
+  const before = entry.before ? JSON.parse(entry.before) : {};
+  const after = JSON.parse(entry.after);
+  const skip = new Set(["id", "person_id", "created_by", "created_at", "author_id", "requested_by", "requested_at", "decided_by", "from_position_id"]);
+  const show = (k, v) => {
+    if (v === null || v === "" || v === undefined) return "—";
+    if (k === "entity_id" || k === "to_entity_id") return meta?.entities.find((e) => e.id === v)?.name ?? String(v);
+    if (k === "job_title_id" || k === "to_job_title_id") return meta?.titles.find((t) => t.id === v)?.name ?? String(v);
+    if (k === "value" && after.kind === "mobile") return fmtMobile(v);
+    if (k === "kind") return LABELS.kinds[v] ?? v;
+    if (k === "status") return LABELS.status[v] ?? v;
+    if (k.endsWith("_at") || k.endsWith("_on") || k.startsWith("valid_")) return fmtDate(v);
+    return String(v);
+  };
+  const parts = [];
+  for (const k of Object.keys(after)) {
+    if (skip.has(k)) continue;
+    const label = LABELS.fields[k] ?? k;
+    if (entry.action === "insert") {
+      if (after[k] !== null && after[k] !== "") parts.push({ label, to: show(k, after[k]) });
+    } else if (JSON.stringify(before[k]) !== JSON.stringify(after[k])) {
+      parts.push({ label, from: show(k, before[k]), to: show(k, after[k]) });
+    }
+  }
+  return parts;
+}
+
+const changeText = (parts) =>
+  parts.map((p) => `${p.label}: ${p.from === undefined ? "" : `${p.from} ← `}${p.to}`).join(" · ");
+const changeHtml = (parts) =>
+  parts.map((p) => `${esc(p.label)}: ${p.from === undefined ? "" : `<bdi>${esc(p.from)}</bdi> ← `}<bdi>${esc(p.to)}</bdi>`).join(" · ");
+
+// ---- Excel-like sheets -------------------------------------------------------------------
+// Users work in Excel, so every list in the app is shown as a sheet (Tabulator):
+// row numbers, sort by clicking a column title, a filter box under each title, select cells
+// (drag, Shift+arrows) and copy them with Ctrl+C straight into Excel, and "تنزيل Excel" for
+// exactly the rows and columns shown. Sheets with editors edit on double click or Enter.
+
+// Same matching rules as the server search (normalize in src/text.rs): hamza forms, ى/ي,
+// ة/ه, no diacritics or tatweel, Arabic-Indic digits, case, punctuation.
+function normalizeAr(v) {
+  return String(v ?? "")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآٱ]/g, "ا").replace(/[ىئ]/g, "ي").replace(/ة/g, "ه").replace(/ؤ/g, "و")
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+// Column filter: every word typed must appear in the cell.
+function textFilter(typed, cellValue) {
+  const hay = normalizeAr(cellValue);
+  return normalizeAr(typed).split(" ").every((w) => hay.includes(w));
+}
+
+// Cell formatters. Cell values are plain text; these only add a link, a badge or LTR direction.
+const linkCell = (url) => (cell) => {
+  const v = cell.getValue();
+  return v === "" || v == null ? "" : `<a href="${url(cell.getRow().getData())}">${esc(v)}</a>`;
+};
+const ltrCell = (cell) => `<span class="ltr">${esc(cell.getValue())}</span>`;
+const badgeCell = (kind) => (cell) => {
+  const v = cell.getValue();
+  return v ? `<span class="badge ${kind(cell.getRow().getData()) ?? ""}">${esc(v)}</span>` : "";
+};
+
+function sheet(el, { title, columnDefaults, ...options }) {
+  const node = typeof el === "string" ? $(el) : el;
+  const editable = options.columns.some((c) => c.editor);
+  const table = new Tabulator(node, {
+    textDirection: "rtl",
+    layout: "fitDataStretch",
+    maxHeight: "70vh",
+    placeholder: "لا توجد بيانات",
+    rowHeader: {
+      resizable: false, frozen: true, width: 46, hozAlign: "center", headerSort: false, headerFilter: false,
+      formatter: "rownum", cssClass: "row-num", download: false, clipboard: false,
+    },
+    selectableRange: 1,
+    selectableRangeRows: true,
+    // Without this every sheet focuses its first cell on load and the page scrolls to the last one.
+    selectableRangeAutoFocus: false,
+    // Tabulator maps ← to "previous column", which is on the right in a right-to-left sheet.
+    // Swap the arrows so they move the way they point on screen, as in Excel.
+    keybindings: {
+      navLeft: 39, navRight: 37,
+      rangeJumpLeft: ["ctrl + 39", "meta + 39"], rangeJumpRight: ["ctrl + 37", "meta + 37"],
+      rangeExpandLeft: "shift + 39", rangeExpandRight: "shift + 37",
+      rangeExpandJumpLeft: ["ctrl + shift + 39", "meta + shift + 39"], rangeExpandJumpRight: ["ctrl + shift + 37", "meta + shift + 37"],
+    },
+    editTriggerEvent: "dblclick",
+    clipboard: "copy",
+    clipboardCopyRowRange: "range",
+    clipboardCopyStyled: false,
+    clipboardCopyConfig: { rowHeaders: false, columnHeaders: false },
+    downloadConfig: { rowHeaders: false },
+    columnDefaults: { headerFilter: "input", headerFilterPlaceholder: "تصفية…", headerFilterFunc: textFilter, ...columnDefaults },
+    ...options,
+  });
+  if (title) addSheetBar(table, node, title, editable);
+  return table;
+}
+
+// Bar above a sheet: rows shown, clear filters, hints, and download as Excel.
+function addSheetBar(table, node, title, editable) {
+  const bar = document.createElement("div");
+  bar.className = "sheet-bar";
+  bar.innerHTML = `
+    <span class="count"></span>
+    <button type="button" class="clear-filters" hidden>إلغاء التصفية</button>
+    <span class="grow"></span>
+    <span class="hint">${editable ? "للتعديل: انقر مرتين على الخلية أو اضغط Enter · " : ""}للنسخ: حدّد الخلايا ثم Ctrl+C</span>
+    <button type="button" class="download" title="الصفوف والأعمدة المعروضة الآن">تنزيل Excel</button>`;
+  node.before(bar);
+  const update = () => {
+    const shown = table.getDataCount("active");
+    const total = table.getDataCount();
+    bar.querySelector(".count").textContent = shown === total ? `${total} صف` : `${shown} من ${total} صف`;
+    bar.querySelector(".clear-filters").hidden = table.getHeaderFilters().length === 0;
+  };
+  table.on("renderComplete", update);
+  table.on("dataFiltered", () => setTimeout(update));
+  bar.querySelector(".clear-filters").onclick = () => table.clearHeaderFilter();
+  bar.querySelector(".download").onclick = () => downloadXlsx(table, title);
+}
+
+// Downloads the rows and columns the sheet shows now (after sorting and filtering) as .xlsx.
+// Tabulator builds the list (it skips columns marked download:false); the server writes the file.
+function downloadXlsx(table, title) {
+  table.download((list, options, setFileContents) => {
+    const header = list.find((r) => r.type === "header");
+    const body = {
+      title,
+      columns: header ? header.columns.map((c) => c?.value ?? "") : [],
+      rows: list.filter((r) => r.type === "row").map((r) => r.columns.map((c) => c?.value ?? "")),
+    };
+    fetch("/api/sheet.xlsx", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(async (res) => {
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `خطأ ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => setFileContents(blob, blob.type))
+      .catch((e) => toast(e.message, true));
+  }, `${title}.xlsx`);
+}
+
+// A column that stores a code (id, role, status) but shows a label. The label is also what the
+// filter offers and what is copied or downloaded. Pass editable to pick the value from a list.
+function lookupCol(map, editable = false) {
+  const label = (v) => map[v] ?? v;
+  return {
+    formatter: "lookup", formatterParams: map,
+    headerFilter: "list", headerFilterParams: { values: map, clearable: true }, headerFilterFunc: "=",
+    accessorDownload: label, accessorClipboard: label,
+    ...(editable ? { editor: "list", editorParams: { values: map } } : {}),
+  };
+}

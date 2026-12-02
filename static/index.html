@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div class="hero">
+    <h1>من نعرف في هذه الجهة؟</h1>
+    <p class="sub">ابحث بالاسم أو الجهة أو الإدارة أو المسمى أو الجوال أو البريد. كل كلمة تكتبها يجب أن تطابق.</p>
+    <input id="q" class="search" type="search" placeholder="مثال: محمد الطاقة، أو 0501234567" autofocus>
+  </div>
+
+  <div id="results-wrap" class="panel" hidden>
+    <h2>نتائج البحث</h2>
+    <p id="results-note" class="muted" style="margin:0 0 6px;font-size:13px"></p>
+    <div id="results"></div>
+  </div>
+
+  <div class="panel">
+    <div class="toolbar"><h2 class="grow" style="margin:0">القطاعات</h2><span id="pending"></span></div>
+    <div id="sectors"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("index.html");
+
+const sectors = sheet("#sectors", {
+  title: "القطاعات",
+  index: "id",
+  columns: [
+    { title: "القطاع", field: "name", formatter: linkCell((r) => `sector.html?id=${r.id}`), minWidth: 260 },
+    { title: "الجهات", field: "entities", sorter: "number", minWidth: 110 },
+    { title: "الأشخاص", field: "persons", sorter: "number", minWidth: 110 },
+    { title: "مدير الحساب", field: "account_manager_text", minWidth: 180 },
+  ],
+});
+
+const results = sheet("#results", {
+  title: "نتائج البحث",
+  index: "id",
+  layoutColumnsOnNewData: true,
+  placeholder: "لا نتائج. جرّب كلمة أقل، أو أضف الشخص من «الجدول والإدخال».",
+  columns: [
+    { title: "الاسم بالعربية", field: "name_ar", formatter: linkCell((r) => `person.html?id=${r.id}`), minWidth: 150 },
+    { title: "الاسم بالإنجليزية", field: "name_en", formatter: linkCell((r) => `person.html?id=${r.id}`), minWidth: 130 },
+    { title: "القطاع", field: "sector", minWidth: 140 },
+    { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 160 },
+    { title: "المسمى", field: "title", minWidth: 130 },
+    { title: "الإدارة", field: "department", minWidth: 110 },
+    { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
+    { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
+  ],
+});
+
+async function loadHome() {
+  const home = await api("GET", "/api/home");
+  await sectors.replaceData(home.sectors.map((s) => ({ ...s, account_manager_text: s.account_manager || "لم يُحدَّد" })));
+  $("#pending").innerHTML = home.pending_transfers
+    ? `<a class="badge warn" href="admin.html">${home.pending_transfers} طلب نقل بانتظار الاعتماد</a>` : "";
+}
+
+let timer;
+async function runSearch() {
+  const q = $("#q").value.trim();
+  history.replaceState(null, "", q ? `?q=${encodeURIComponent(q)}` : location.pathname);
+  const wrap = $("#results-wrap");
+  if (!q) { wrap.hidden = true; return; }
+  try {
+    const rows = await api("GET", `/api/search?q=${encodeURIComponent(q)}`);
+    // The sheet was built while hidden: lay it out again once it is visible.
+    if (wrap.hidden) { wrap.hidden = false; results.redraw(true); }
+    $("#results-note").textContent = rows.length >= 200 ? "تظهر أول 200 نتيجة فقط؛ أضف كلمة لتضييق البحث." : "";
+    await results.replaceData(rows.map((r) => ({ ...r, mobile_display: fmtMobile(r.mobile) })));
+  } catch (e) { toast(e.message, true); }
+}
+
+$("#q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(runSearch, 250); });
+$("#q").value = param("q") || "";
+sectors.on("tableBuilt", () => loadHome().catch((e) => toast(e.message, true)));
+results.on("tableBuilt", () => { if ($("#q").value) runSearch(); });
+</script>
+</body>
+</html>

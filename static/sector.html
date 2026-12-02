@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>القطاع — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <p class="muted"><a href="index.html">القطاعات</a></p>
+  <h1 id="title">…</h1>
+  <p class="sub" id="manager"></p>
+
+  <div class="panel">
+    <h2>الجهات</h2>
+    <div id="entities"></div>
+    <p class="muted" style="font-size:13px">«ناقصة» تعني أن بعض المسميات الثابتة لا يشغلها أحد. التعريف النهائي لم يُعتمد بعد. لعرض الناقصة فقط اختر من تصفية عمود «الحالة».</p>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("");
+const STATES = { empty: ["لا يوجد أحد", "bad"], partial: ["ناقصة", "warn"], full: ["مكتملة", "ok"] };
+const stateOf = (e, total) => (e.persons === 0 ? "empty" : e.filled_titles < total ? "partial" : "full");
+
+let entities;
+
+(async () => {
+  try {
+    const data = await api("GET", `/api/sectors/${param("id")}`);
+    document.title = `${data.sector.name} — دليل العملاء الذكي`;
+    $("#title").textContent = data.sector.name;
+    const empty = data.entities.filter((e) => e.persons === 0).length;
+    $("#manager").textContent = `مدير الحساب: ${data.sector.account_manager || "لم يُحدَّد"} · ${data.entities.length} جهة · ${empty} بلا أشخاص`;
+    const labels = Object.values(STATES).map(([label]) => label);
+    entities = sheet("#entities", {
+      title: `جهات ${data.sector.name}`,
+      index: "id",
+      data: data.entities.map((e) => {
+        const state = stateOf(e, data.total_titles);
+        return { ...e, state, state_label: STATES[state][0], vacant_titles: e.vacant_titles || "" };
+      }),
+      columns: [
+        { title: "الجهة", field: "name", formatter: linkCell((r) => `entity.html?id=${r.id}`), minWidth: 200 },
+        { title: "أسماء أخرى", field: "aliases", minWidth: 160 },
+        { title: "الأشخاص", field: "persons", sorter: "number", minWidth: 100 },
+        { title: `المسميات المشغولة (من ${data.total_titles})`, field: "filled_titles", sorter: "number" },
+        { title: "المسميات الشاغرة", field: "vacant_titles", minWidth: 220 },
+        {
+          title: "الحالة", field: "state_label", minWidth: 130, formatter: badgeCell((r) => STATES[r.state][1]),
+          headerFilter: "list", headerFilterParams: { values: labels, clearable: true }, headerFilterFunc: "=",
+        },
+      ],
+    });
+  } catch (e) { toast(e.message, true); }
+})();
+</script>
+</body>
+</html>

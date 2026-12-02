@@ -1,0 +1,14 @@
+[package]
+name = "smart_directory"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+calamine = "0.39.0"
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
+rust_xlsxwriter = "0.105.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tower-http = { version = "0.7.1", features = ["fs"] }

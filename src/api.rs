@@ -1,0 +1,691 @@
+//! JSON API. Every write goes through db::write so the change log records who and from where.
+//! The prototype has no login: the acting user comes from the X-User-Id header (picked in the UI).
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, header},
+    response::IntoResponse,
+    routing::{get, patch, post},
+};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use crate::db::{ApiError, Db, bad, lock, not_found, row_json, rows_json, write};
+use crate::rows::{self, InRow};
+use crate::text;
+
+type Res = Result<Json<Value>, ApiError>;
+
+pub fn router(db: Db) -> Router {
+    Router::new()
+        .route("/api/meta", get(meta))
+        .route("/api/home", get(home))
+        .route("/api/search", get(search))
+        .route("/api/sectors/{id}", get(sector))
+        .route("/api/entities/{id}", get(entity))
+        .route("/api/persons/{id}", get(person).patch(patch_person))
+        .route("/api/persons/{id}/archive", post(archive))
+        .route("/api/persons/{id}/restore", post(restore))
+        .route("/api/persons/{id}/memos", post(add_memo))
+        .route("/api/persons/{id}/transfers", post(request_transfer))
+        .route("/api/transfers", get(list_transfers))
+        .route("/api/transfers/{id}/decide", post(decide_transfer))
+        .route("/api/grid", get(grid))
+        .route("/api/rows/check", post(check_rows))
+        .route("/api/rows/commit", post(commit_rows))
+        .route("/api/import/parse", post(parse_excel))
+        .route("/api/template.xlsx", get(template))
+        .route("/api/export.xlsx", get(export))
+        .route("/api/sheet.xlsx", post(sheet))
+        .route("/api/admin/{table}", post(admin_create))
+        .route("/api/admin/{table}/{id}", patch(admin_patch))
+        .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
+        .with_state(db)
+}
+
+fn actor(h: &HeaderMap) -> Option<i64> {
+    h.get("x-user-id")?.to_str().ok()?.parse().ok()
+}
+
+// ---- reading -----------------------------------------------------------------------------
+
+async fn meta(State(db): State<Db>) -> Res {
+    let c = lock(&db);
+    Ok(Json(json!({
+        "sectors": rows_json(&c, "SELECT s.id, s.name, s.sort_order, s.account_manager_id FROM sectors s ORDER BY s.sort_order", [])?,
+        "entities": rows_json(&c,
+            "SELECT e.id, e.name, e.aliases, e.sector_id, e.status,
+                    (SELECT count(*) FROM positions p JOIN persons pe ON pe.id = p.person_id
+                     WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons
+             FROM entities e ORDER BY e.name", [])?,
+        "titles": rows_json(&c, "SELECT id, name, sort_order, is_other, active FROM job_titles ORDER BY is_other, sort_order, name", [])?,
+        "users": rows_json(&c, "SELECT id, name, mobile, role, sector_id, status FROM users ORDER BY id", [])?,
+    })))
+}
+
+async fn home(State(db): State<Db>) -> Res {
+    let c = lock(&db);
+    let sectors = rows_json(
+        &c,
+        "SELECT s.id, s.name, u.name AS account_manager,
+                (SELECT count(*) FROM entities e WHERE e.sector_id = s.id AND e.status = 'active') AS entities,
+                (SELECT count(*) FROM positions p JOIN entities e ON e.id = p.entity_id JOIN persons pe ON pe.id = p.person_id
+                 WHERE e.sector_id = s.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons
+         FROM sectors s LEFT JOIN users u ON u.id = s.account_manager_id ORDER BY s.sort_order",
+        [],
+    )?;
+    let pending: i64 = c.query_row("SELECT count(*) FROM transfer_requests WHERE status = 'pending'", [], |r| r.get(0))?;
+    Ok(Json(json!({ "sectors": sectors, "pending_transfers": pending })))
+}
+
+/// Current row of a person as shown in the grid and in search results.
+const PERSON_ROW: &str = "
+    SELECT p.id, p.name_ar, p.name_en, p.status, s.id AS sector_id, s.name AS sector, e.id AS entity_id, e.name AS entity,
+           pos.department, jt.name AS job_title, pos.title_other,
+           CASE WHEN jt.is_other = 1 AND pos.title_other <> '' THEN pos.title_other ELSE jt.name END AS title,
+           (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'mobile' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS mobile,
+           (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'email' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS email,
+           p.created_at
+    FROM persons p
+    LEFT JOIN positions pos ON pos.person_id = p.id AND pos.ended_on IS NULL
+    LEFT JOIN entities e ON e.id = pos.entity_id
+    LEFT JOIN sectors s ON s.id = e.sector_id
+    LEFT JOIN job_titles jt ON jt.id = pos.job_title_id";
+
+async fn grid(State(db): State<Db>) -> Res {
+    let c = lock(&db);
+    Ok(Json(json!(rows_json(&c, &format!("{PERSON_ROW} WHERE p.status = 'active' ORDER BY p.id DESC"), [])?)))
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    #[serde(default)]
+    q: String,
+}
+
+/// Search by name, entity (or alias), department, title, mobile or email. Every word must match.
+async fn search(State(db): State<Db>, Query(q): Query<SearchQ>) -> Res {
+    let tokens = text::search_tokens(&q.q);
+    if tokens.is_empty() {
+        return Ok(Json(json!([])));
+    }
+    let mut sql = format!(
+        "SELECT * FROM (
+           SELECT r.*, normalize_ar(r.name_ar || ' ' || r.name_en || ' ' || coalesce(r.entity, '') || ' ' ||
+                  coalesce((SELECT aliases FROM entities WHERE id = r.entity_id), '') || ' ' || coalesce(r.department, '') || ' ' ||
+                  coalesce(r.job_title, '') || ' ' || coalesce(r.title_other, '') || ' ' ||
+                  coalesce((SELECT group_concat(value, ' ') FROM contacts c WHERE c.person_id = r.id), '')) AS hay
+           FROM ({PERSON_ROW} WHERE p.status = 'active') r
+         ) WHERE 1"
+    );
+    for i in 1..=tokens.len() {
+        sql += &format!(" AND hay LIKE '%' || ?{i} || '%'");
+    }
+    sql += " ORDER BY name_ar LIMIT 200";
+    let c = lock(&db);
+    let mut rows = rows_json(&c, &sql, rusqlite::params_from_iter(tokens.iter()))?;
+    for r in &mut rows {
+        if let Some(o) = r.as_object_mut() {
+            o.remove("hay");
+        }
+    }
+    Ok(Json(json!(rows)))
+}
+
+async fn sector(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    let c = lock(&db);
+    let sector = row_json(
+        &c,
+        "SELECT s.id, s.name, u.name AS account_manager FROM sectors s LEFT JOIN users u ON u.id = s.account_manager_id WHERE s.id = ?1",
+        [id],
+    )?;
+    let entities = rows_json(
+        &c,
+        "SELECT e.id, e.name, e.aliases,
+                (SELECT count(*) FROM positions p JOIN persons pe ON pe.id = p.person_id
+                 WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons,
+                (SELECT count(DISTINCT p.job_title_id) FROM positions p JOIN persons pe ON pe.id = p.person_id
+                 JOIN job_titles jt ON jt.id = p.job_title_id
+                 WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active' AND jt.is_other = 0 AND jt.active = 1) AS filled_titles,
+                (SELECT group_concat(jt.name, '، ' ORDER BY jt.sort_order, jt.name) FROM job_titles jt
+                 WHERE jt.is_other = 0 AND jt.active = 1 AND NOT EXISTS (
+                     SELECT 1 FROM positions p JOIN persons pe ON pe.id = p.person_id
+                     WHERE p.entity_id = e.id AND p.job_title_id = jt.id AND p.ended_on IS NULL AND pe.status = 'active')) AS vacant_titles
+         FROM entities e WHERE e.sector_id = ?1 AND e.status = 'active' ORDER BY e.name",
+        [id],
+    )?;
+    let total_titles: i64 = c.query_row("SELECT count(*) FROM job_titles WHERE is_other = 0 AND active = 1", [], |r| r.get(0))?;
+    Ok(Json(json!({ "sector": sector, "entities": entities, "total_titles": total_titles })))
+}
+
+async fn entity(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    let c = lock(&db);
+    let entity = row_json(
+        &c,
+        "SELECT e.id, e.name, e.aliases, e.status, s.id AS sector_id, s.name AS sector
+         FROM entities e JOIN sectors s ON s.id = e.sector_id WHERE e.id = ?1",
+        [id],
+    )?;
+    let titles = rows_json(&c, "SELECT id, name, is_other FROM job_titles WHERE active = 1 ORDER BY is_other, sort_order, name", [])?;
+    let persons = rows_json(
+        &c,
+        &format!("{PERSON_ROW} WHERE p.status = 'active' AND pos.entity_id = ?1 ORDER BY p.name_ar"),
+        [id],
+    )?;
+    // job_title_id is needed to group people under the fixed titles.
+    let ids: HashMap<i64, i64> = c
+        .prepare("SELECT person_id, job_title_id FROM positions WHERE entity_id = ?1 AND ended_on IS NULL")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let persons: Vec<Value> = persons
+        .into_iter()
+        .map(|mut p| {
+            let pid = p["id"].as_i64().unwrap_or_default();
+            p["job_title_id"] = json!(ids.get(&pid));
+            p
+        })
+        .collect();
+    Ok(Json(json!({ "entity": entity, "titles": titles, "persons": persons })))
+}
+
+async fn person(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    let c = lock(&db);
+    let person = row_json(
+        &c,
+        "SELECT p.id, p.name_ar, p.name_en, p.status, p.created_at, u.name AS created_by
+         FROM persons p LEFT JOIN users u ON u.id = p.created_by WHERE p.id = ?1",
+        [id],
+    )?;
+    // The same current row as in the grid and search results (current position, open contacts).
+    let current = row_json(&c, &format!("{PERSON_ROW} WHERE p.id = ?1"), [id])?;
+    let contacts = rows_json(
+        &c,
+        "SELECT id, kind, value, valid_from, valid_to FROM contacts WHERE person_id = ?1 ORDER BY valid_to IS NOT NULL, id DESC",
+        [id],
+    )?;
+    let positions = rows_json(
+        &c,
+        "SELECT pos.id, pos.department, pos.title_other, pos.started_on, pos.ended_on,
+                e.id AS entity_id, e.name AS entity, s.name AS sector, jt.name AS job_title, jt.is_other
+         FROM positions pos JOIN entities e ON e.id = pos.entity_id JOIN sectors s ON s.id = e.sector_id
+         JOIN job_titles jt ON jt.id = pos.job_title_id
+         WHERE pos.person_id = ?1 ORDER BY pos.ended_on IS NOT NULL, pos.id DESC",
+        [id],
+    )?;
+    // Consultant names are never sent here: only the count of open links to active consultants.
+    let consultants: i64 = c.query_row(
+        "SELECT count(*) FROM consultant_links l JOIN consultants k ON k.id = l.consultant_id
+         WHERE l.person_id = ?1 AND l.unlinked_at IS NULL AND k.status = 'active'",
+        [id],
+        |r| r.get(0),
+    )?;
+    let memos = rows_json(
+        &c,
+        "SELECT m.id, m.body, m.created_at, u.name AS author FROM memos m LEFT JOIN users u ON u.id = m.author_id
+         WHERE m.person_id = ?1 ORDER BY m.id DESC",
+        [id],
+    )?;
+    let transfers = rows_json(
+        &c,
+        "SELECT t.id, t.status, t.note, t.to_department, t.to_title_other, t.requested_at, t.decided_at, t.decision_note,
+                e.name AS to_entity, jt.name AS to_title, ru.name AS requested_by, du.name AS decided_by
+         FROM transfer_requests t JOIN entities e ON e.id = t.to_entity_id JOIN job_titles jt ON jt.id = t.to_job_title_id
+         LEFT JOIN users ru ON ru.id = t.requested_by LEFT JOIN users du ON du.id = t.decided_by
+         WHERE t.person_id = ?1 ORDER BY t.id DESC",
+        [id],
+    )?;
+    let log = rows_json(
+        &c,
+        "SELECT l.id, l.at, l.source, l.table_name, l.row_id, l.action, l.before, l.after, u.name AS actor
+         FROM change_log l LEFT JOIN users u ON u.id = l.actor_id
+         WHERE (l.table_name = 'persons' AND l.row_id = ?1)
+            OR (l.table_name = 'positions' AND l.row_id IN (SELECT id FROM positions WHERE person_id = ?1))
+            OR (l.table_name = 'contacts' AND l.row_id IN (SELECT id FROM contacts WHERE person_id = ?1))
+            OR (l.table_name = 'memos' AND l.row_id IN (SELECT id FROM memos WHERE person_id = ?1))
+            OR (l.table_name = 'transfer_requests' AND l.row_id IN (SELECT id FROM transfer_requests WHERE person_id = ?1))
+         ORDER BY l.id DESC",
+        [id],
+    )?;
+    Ok(Json(json!({
+        "person": person, "current": current, "contacts": contacts, "positions": positions, "consultant_count": consultants,
+        "memos": memos, "transfers": transfers, "log": log,
+    })))
+}
+
+async fn list_transfers(State(db): State<Db>) -> Res {
+    let c = lock(&db);
+    Ok(Json(json!(rows_json(
+        &c,
+        "SELECT t.id, t.status, t.note, t.to_department, t.to_title_other, t.requested_at, t.decided_at, t.decision_note,
+                p.id AS person_id, CASE WHEN p.name_ar <> '' THEN p.name_ar ELSE p.name_en END AS person,
+                fe.name AS from_entity, e.name AS to_entity, jt.name AS to_title,
+                ru.name AS requested_by, du.name AS decided_by
+         FROM transfer_requests t JOIN persons p ON p.id = t.person_id
+         JOIN entities e ON e.id = t.to_entity_id JOIN job_titles jt ON jt.id = t.to_job_title_id
+         LEFT JOIN positions fp ON fp.id = t.from_position_id LEFT JOIN entities fe ON fe.id = fp.entity_id
+         LEFT JOIN users ru ON ru.id = t.requested_by LEFT JOIN users du ON du.id = t.decided_by
+         ORDER BY t.status <> 'pending', t.id DESC LIMIT 300",
+        [],
+    )?)))
+}
+
+// ---- entry from the grid and from Excel ----------------------------------------------------
+
+#[derive(Deserialize)]
+struct RowsBody {
+    rows: Vec<InRow>,
+    #[serde(default)]
+    source: String,
+}
+
+async fn check_rows(State(db): State<Db>, Json(b): Json<RowsBody>) -> Res {
+    let c = lock(&db);
+    Ok(Json(json!(rows::check(&c, &b.rows)?)))
+}
+
+/// Manual entry needs no approval: ready rows become active straight away (decision #2).
+async fn commit_rows(State(db): State<Db>, headers: HeaderMap, Json(b): Json<RowsBody>) -> Res {
+    let source = if b.source == "excel" { "excel" } else { "grid" };
+    let mut c = lock(&db);
+    let out = write(&mut c, actor(&headers), source, |tx, actor| rows::commit(tx, actor, &b.rows))?;
+    Ok(Json(json!(out)))
+}
+
+async fn parse_excel(State(db): State<Db>, body: Bytes) -> Res {
+    if body.is_empty() {
+        return Err(bad("الملف فارغ"));
+    }
+    let c = lock(&db);
+    Ok(Json(json!(rows::parse_excel(&c, &body)?)))
+}
+
+fn xlsx_response(bytes: Vec<u8>, file: &str) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}\"")),
+        ],
+        bytes,
+    )
+}
+
+async fn template(State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+    let c = lock(&db);
+    Ok(xlsx_response(rows::workbook(&c, false)?, "contacts-template.xlsx"))
+}
+
+async fn export(State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+    let c = lock(&db);
+    Ok(xlsx_response(rows::workbook(&c, true)?, "contacts-export.xlsx"))
+}
+
+#[derive(Deserialize)]
+struct SheetBody {
+    #[serde(default)]
+    title: String,
+    columns: Vec<String>,
+    #[serde(default)]
+    rows: Vec<Vec<Value>>,
+}
+
+/// "تنزيل Excel" under every table: the page sends what the table shows (visible columns,
+/// filtered and sorted rows) and gets it back as an .xlsx file. Nothing is read from the database.
+async fn sheet(Json(b): Json<SheetBody>) -> Result<impl IntoResponse, ApiError> {
+    if b.columns.is_empty() {
+        return Err(bad("لا توجد أعمدة للتنزيل"));
+    }
+    Ok(xlsx_response(rows::sheet_workbook(&b.title, &b.columns, &b.rows)?, "sheet.xlsx"))
+}
+
+// ---- editing a person ----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FieldValue {
+    field: String,
+    #[serde(default)]
+    value: Value,
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn person_status(c: &Connection, id: i64) -> Result<String, ApiError> {
+    c.query_row("SELECT status FROM persons WHERE id = ?1", [id], |r| r.get(0)).optional()?.ok_or_else(not_found)
+}
+
+/// Edits basic fields from the grid. Position fields (entity, title, department) are changed only
+/// through a transfer request, so the position history stays correct.
+/// A changed mobile or email closes the old value (kept in history) and opens the new one.
+async fn patch_person(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
+    let mut c = lock(&db);
+    write(&mut c, actor(&headers), "grid", |tx, actor| {
+        if person_status(tx, id)? != "active" {
+            return Err(bad("لا يمكن تعديل شخص مؤرشف؛ استعده أولًا"));
+        }
+        let raw = value_text(&b.value);
+        match b.field.as_str() {
+            "name_ar" | "name_en" => {
+                tx.execute(&format!("UPDATE persons SET {} = ?1 WHERE id = ?2", b.field), params![text::clean(&raw), id])?;
+            }
+            kind @ ("mobile" | "email") => {
+                let new = match raw.trim() {
+                    "" => None,
+                    v if kind == "mobile" => Some(text::mobile(v).map_err(bad)?),
+                    v => Some(text::email(v).map_err(bad)?),
+                };
+                let current: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT id, value FROM contacts WHERE person_id = ?1 AND kind = ?2 AND valid_to IS NULL ORDER BY id DESC LIMIT 1",
+                        params![id, kind],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if current.as_ref().map(|c| &c.1) == new.as_ref() {
+                    return Ok(());
+                }
+                if let Some(v) = &new {
+                    let owner: Option<(i64, String)> = tx
+                        .query_row(
+                            "SELECT p.id, CASE WHEN p.name_ar <> '' THEN p.name_ar ELSE p.name_en END
+                             FROM contacts c JOIN persons p ON p.id = c.person_id
+                             WHERE c.kind = ?1 AND c.value = ?2 AND c.valid_to IS NULL AND c.person_id <> ?3 LIMIT 1",
+                            params![kind, v, id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((pid, name)) = owner {
+                        return Err(bad(format!("هذه القيمة مسجّلة للشخص «{name}» رقم {pid}")));
+                    }
+                }
+                if let Some((cid, _)) = current {
+                    tx.execute("UPDATE contacts SET valid_to = datetime('now') WHERE id = ?1", [cid])?;
+                }
+                if let Some(v) = new {
+                    tx.execute(
+                        "INSERT INTO contacts (person_id, kind, value, created_by) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, kind, v, actor],
+                    )?;
+                }
+            }
+            "entity" | "title" | "department" | "sector" => {
+                return Err(bad("لتغيير الجهة أو المسمى أو الإدارة استخدم «طلب نقل» من صفحة الشخص"));
+            }
+            _ => return Err(bad("هذا الحقل لا يُعدَّل")),
+        }
+        Ok(())
+    })?;
+    Ok(Json(row_json(&c, &format!("{PERSON_ROW} WHERE p.id = ?1"), [id])?))
+}
+
+async fn set_status(db: &Db, headers: &HeaderMap, id: i64, from: &str, to: &str) -> Res {
+    let mut c = lock(db);
+    write(&mut c, actor(headers), "manual", |tx, _| {
+        let n = tx.execute("UPDATE persons SET status = ?1 WHERE id = ?2 AND status = ?3", params![to, id, from])?;
+        if n == 0 {
+            return Err(bad("الحالة الحالية لا تسمح بهذا الإجراء"));
+        }
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Archive instead of delete: the person disappears from search and the grid, the record stays.
+async fn archive(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
+    set_status(&db, &headers, id, "active", "archived").await
+}
+
+async fn restore(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
+    set_status(&db, &headers, id, "archived", "active").await
+}
+
+#[derive(Deserialize)]
+struct MemoBody {
+    body: String,
+}
+
+/// Memos are append-only: a correction is a new memo.
+async fn add_memo(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<MemoBody>) -> Res {
+    let body = b.body.trim().to_string();
+    if body.is_empty() {
+        return Err(bad("نص المذكرة فارغ"));
+    }
+    if body.chars().count() > 5000 {
+        return Err(bad("المذكرة أطول من 5000 حرف"));
+    }
+    let mut c = lock(&db);
+    write(&mut c, actor(&headers), "manual", |tx, actor| {
+        person_status(tx, id)?;
+        tx.execute("INSERT INTO memos (person_id, body, author_id) VALUES (?1, ?2, ?3)", params![id, body, actor])?;
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- transfers -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TransferBody {
+    entity_id: i64,
+    job_title_id: i64,
+    #[serde(default)]
+    title_other: String,
+    #[serde(default)]
+    department: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn request_transfer(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<TransferBody>) -> Res {
+    let mut c = lock(&db);
+    write(&mut c, actor(&headers), "manual", |tx, actor| {
+        if person_status(tx, id)? != "active" {
+            return Err(bad("لا يمكن نقل شخص مؤرشف"));
+        }
+        let pending: i64 =
+            tx.query_row("SELECT count(*) FROM transfer_requests WHERE person_id = ?1 AND status = 'pending'", [id], |r| r.get(0))?;
+        if pending > 0 {
+            return Err(bad("يوجد طلب نقل بانتظار الاعتماد لهذا الشخص"));
+        }
+        let entity_ok: bool =
+            tx.query_row("SELECT count(*) > 0 FROM entities WHERE id = ?1 AND status = 'active'", [b.entity_id], |r| r.get(0))?;
+        let is_other: Option<bool> = tx
+            .query_row("SELECT is_other FROM job_titles WHERE id = ?1 AND active = 1", [b.job_title_id], |r| r.get(0))
+            .optional()?;
+        if !entity_ok {
+            return Err(bad("الجهة الجديدة غير موجودة"));
+        }
+        let Some(is_other) = is_other else { return Err(bad("المسمى غير موجود")) };
+        let title_other = if is_other { text::clean(&b.title_other) } else { String::new() };
+        let from: Option<i64> = tx
+            .query_row("SELECT id FROM positions WHERE person_id = ?1 AND ended_on IS NULL", [id], |r| r.get(0))
+            .optional()?;
+        tx.execute(
+            "INSERT INTO transfer_requests (person_id, from_position_id, to_entity_id, to_job_title_id, to_title_other,
+                                            to_department, note, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, from, b.entity_id, b.job_title_id, title_other, text::clean(&b.department), b.note.trim(), actor],
+        )?;
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    approve: bool,
+    #[serde(default)]
+    note: String,
+}
+
+/// Approving closes the open position today and opens the new one today; memos and the log stay
+/// with the person. In the prototype anyone can decide (no permissions yet).
+async fn decide_transfer(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<DecideBody>) -> Res {
+    let mut c = lock(&db);
+    write(&mut c, actor(&headers), "transfer", |tx, actor| {
+        let (person, entity, title, title_other, department, status): (i64, i64, i64, String, String, String) = tx
+            .query_row(
+                "SELECT person_id, to_entity_id, to_job_title_id, to_title_other, to_department, status
+                 FROM transfer_requests WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?
+            .ok_or_else(not_found)?;
+        if status != "pending" {
+            return Err(bad("تم البت في هذا الطلب مسبقًا"));
+        }
+        if b.approve {
+            tx.execute("UPDATE positions SET ended_on = date('now') WHERE person_id = ?1 AND ended_on IS NULL", [person])?;
+            tx.execute(
+                "INSERT INTO positions (person_id, entity_id, job_title_id, title_other, department, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![person, entity, title, title_other, department, actor],
+            )?;
+        }
+        tx.execute(
+            "UPDATE transfer_requests SET status = ?1, decided_by = ?2, decided_at = datetime('now'), decision_note = ?3 WHERE id = ?4",
+            params![if b.approve { "approved" } else { "rejected" }, actor, b.note.trim(), id],
+        )?;
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- admin: sectors, entities, job titles, users ---------------------------------------------
+
+/// Columns the admin page may edit, per table. Everything else is read-only.
+fn admin_editable(table: &str, field: &str) -> bool {
+    matches!(
+        (table, field),
+        ("entities", "name" | "aliases" | "sector_id" | "status")
+            | ("job_titles", "name" | "sort_order" | "active")
+            | ("sectors", "name" | "sort_order" | "account_manager_id")
+            | ("users", "name" | "mobile" | "role" | "sector_id" | "status")
+    )
+}
+
+fn sql_value(field: &str, v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Bool(b) => SqlValue::Integer(*b as i64),
+        Value::Number(n) => n.as_i64().map(SqlValue::Integer).unwrap_or_else(|| SqlValue::Real(n.as_f64().unwrap_or_default())),
+        Value::String(s) => {
+            let s = if field == "aliases" { s.trim().to_string() } else { text::clean(s) };
+            if s.is_empty() && field.ends_with("_id") {
+                SqlValue::Null
+            } else if let (true, Ok(n)) = (field.ends_with("_id") || field == "sort_order" || field == "active", s.parse::<i64>()) {
+                SqlValue::Integer(n)
+            } else {
+                SqlValue::Text(s)
+            }
+        }
+        other => SqlValue::Text(other.to_string()),
+    }
+}
+
+/// Entity and job title names must stay unique after normalisation (so matching is unambiguous).
+fn ensure_unique_name(c: &Connection, table: &str, name: &str, except: i64) -> Result<(), ApiError> {
+    if name.trim().is_empty() {
+        return Err(bad("الاسم مطلوب"));
+    }
+    let taken: bool = c.query_row(
+        &format!("SELECT count(*) > 0 FROM {table} WHERE normalize_ar(name) = normalize_ar(?1) AND id <> ?2"),
+        params![name, except],
+        |r| r.get(0),
+    )?;
+    if taken { Err(bad(format!("الاسم «{name}» مستخدم مسبقًا"))) } else { Ok(()) }
+}
+
+async fn admin_create(State(db): State<Db>, headers: HeaderMap, Path(table): Path<String>, Json(b): Json<HashMap<String, Value>>) -> Res {
+    let field = |k: &str| b.get(k).map(value_text).map(|s| text::clean(&s)).unwrap_or_default();
+    let mut c = lock(&db);
+    let id = write(&mut c, actor(&headers), "admin", |tx, actor| {
+        match table.as_str() {
+            "entities" => {
+                let name = field("name");
+                ensure_unique_name(tx, "entities", &name, 0)?;
+                let sector: i64 = field("sector_id").parse().map_err(|_| bad("اختر القطاع"))?;
+                let aliases = b.get("aliases").map(value_text).unwrap_or_default();
+                tx.execute(
+                    "INSERT INTO entities (sector_id, name, aliases, created_by) VALUES (?1, ?2, ?3, ?4)",
+                    params![sector, name, aliases.trim(), actor],
+                )?;
+            }
+            "job_titles" => {
+                let name = field("name");
+                ensure_unique_name(tx, "job_titles", &name, 0)?;
+                tx.execute(
+                    "INSERT INTO job_titles (name, sort_order) VALUES (?1, (SELECT coalesce(max(sort_order), 0) + 1 FROM job_titles WHERE is_other = 0))",
+                    [name],
+                )?;
+            }
+            "users" => {
+                let name = field("name");
+                if name.is_empty() {
+                    return Err(bad("الاسم مطلوب"));
+                }
+                let role = match field("role").as_str() {
+                    "" => "user".to_string(),
+                    r => r.to_string(),
+                };
+                tx.execute("INSERT INTO users (name, role) VALUES (?1, ?2)", params![name, role])?;
+            }
+            _ => return Err(bad("لا يمكن الإضافة إلى هذا الجدول")),
+        }
+        Ok(tx.last_insert_rowid())
+    })?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn admin_patch(
+    State(db): State<Db>,
+    headers: HeaderMap,
+    Path((table, id)): Path<(String, i64)>,
+    Json(b): Json<FieldValue>,
+) -> Res {
+    if !admin_editable(&table, &b.field) {
+        return Err(bad("هذا الحقل لا يُعدَّل من لوحة الإدارة"));
+    }
+    let value = sql_value(&b.field, &b.value);
+    let mut c = lock(&db);
+    write(&mut c, actor(&headers), "admin", |tx, _| {
+        if b.field == "name" && (table == "entities" || table == "job_titles") {
+            ensure_unique_name(tx, &table, &value_text(&b.value), id)?;
+        }
+        if table == "job_titles" && b.field == "active" {
+            let other: bool = tx.query_row("SELECT is_other = 1 FROM job_titles WHERE id = ?1", [id], |r| r.get(0))?;
+            if other && value == SqlValue::Integer(0) {
+                return Err(bad("لا يمكن إيقاف «أخرى»؛ يُستخدم للمسميات غير الموجودة في القائمة"));
+            }
+        }
+        let n = tx.execute(&format!("UPDATE {table} SET {} = ?1 WHERE id = ?2", b.field), params![value, id])?;
+        if n == 0 {
+            return Err(not_found());
+        }
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Used by main.rs: copies the database once a day into data/backups (VACUUM INTO).
+pub fn daily_backup(db: &Db, dir: &std::path::Path) -> Result<Option<String>, ApiError> {
+    let c = lock(db);
+    let day: String = c.query_row("SELECT date('now')", [], |r| r.get(0))?;
+    let file = dir.join(format!("directory-{day}.db"));
+    if file.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| bad(e.to_string()))?;
+    c.execute("VACUUM INTO ?1", [file.to_string_lossy()])?;
+    Ok(Some(file.to_string_lossy().into_owned()))
+}
+

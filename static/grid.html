@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>الجدول والإدخال — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wide">
+  <div class="tabs">
+    <button data-tab="entry" class="active">إدخال جديد ورفع Excel</button>
+    <button data-tab="existing">البيانات الحالية <span id="existing-count" class="muted"></span></button>
+  </div>
+
+  <!-- New rows: typed, pasted or uploaded. Nothing reaches the database until "حفظ". -->
+  <section id="tab-entry">
+    <div class="toolbar">
+      <button id="add-row" class="primary">+ صف جديد</button>
+      <label class="badge info" style="cursor:pointer;padding:6px 12px;line-height:1.4">رفع ملف Excel
+        <input id="file" type="file" accept=".xlsx,.xls,.xlsm,.ods" hidden></label>
+      <button id="paste-toggle">لصق من Excel</button>
+      <a href="/api/template.xlsx"><button>تنزيل القالب</button></a>
+      <span class="sep"></span>
+      <button id="check">تحقق</button>
+      <button id="save" class="primary">حفظ الصفوف الجاهزة</button>
+      <span class="sep"></span>
+      <button id="clear" class="danger">إفراغ القائمة</button>
+      <span class="grow"></span>
+      <span id="counts"></span>
+    </div>
+
+    <div id="paste-panel" class="panel" hidden>
+      <p class="muted" style="margin-top:0">انسخ صفوفًا من Excel والصقها هنا. ترتيب الأعمدة كترتيب القالب، ويُتجاهل صف العناوين إن نُسخ.</p>
+      <textarea id="paste-text" style="min-height:120px;direction:rtl"></textarea>
+      <div class="toolbar" style="margin-top:8px"><button id="paste-add" class="primary">إضافة الصفوف</button></div>
+    </div>
+
+    <div id="upload-info" class="panel" hidden></div>
+    <div id="staging"></div>
+    <p class="muted" style="font-size:13px">
+      الصفوف الجاهزة تُحفظ مباشرة دون اعتماد. الجهة غير الموجودة تُضاف إذا كُتب قطاعها. المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
+      التكرار يُكشف بالجوال أو البريد، والصف المكرر لا يُحفظ. القائمة محفوظة في هذا المتصفح حتى تحفظها أو تفرغها.
+      «تنزيل Excel» فوق الجدول ينزّل الصفوف المعروضة مع نتيجة التحقق، لمراجعة غير المحفوظ منها.
+    </p>
+  </section>
+
+  <!-- Saved data: basic fields editable in place; position changes go through a transfer request. -->
+  <section id="tab-existing" hidden>
+    <div class="toolbar">
+      <a href="/api/export.xlsx"><button title="كل البيانات بأعمدة قالب الرفع وقوائمه">تنزيل الكل بصيغة قالب الرفع</button></a>
+      <button id="reload">تحديث</button>
+      <span class="grow"></span>
+      <span class="muted" style="font-size:13px">الخلايا الرمادية (القطاع، الجهة، الإدارة، المسمى) تتغير بطلب نقل من صفحة الشخص.</span>
+    </div>
+    <div id="existing"></div>
+  </section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("grid.html");
+
+const FIELDS = ["name_ar", "name_en", "sector", "entity", "department", "title", "mobile", "email", "note"];
+const STATUS = {
+  ready: ["جاهز", "ok"], duplicate: ["مكرر", "warn"], error: ["خطأ", "bad"], unchecked: ["بحاجة لتحقق", ""],
+};
+let seq = Date.now();
+const newKey = () => "k" + seq++;
+let lists = { sectors: [], entities: [], titles: [] };
+
+async function loadLists() {
+  const meta = await loadMeta(true);
+  lists = {
+    sectors: meta.sectors.map((s) => s.name),
+    entities: meta.entities.filter((e) => e.status === "active").map((e) => e.name),
+    titles: meta.titles.filter((t) => t.active).map((t) => t.name),
+  };
+}
+
+const pick = (r) => Object.fromEntries(["key", "line", ...FIELDS].map((f) => [f, r[f] ?? (f === "line" ? null : "")]));
+const statusFields = (c) => ({
+  status: c.status, status_label: STATUS[c.status]?.[0] ?? c.status,
+  messages_text: (c.messages || []).join(" · "), duplicate_of: c.duplicate_of ?? null,
+});
+const unchecked = () => ({ status: "unchecked", status_label: STATUS.unchecked[0], messages_text: "", duplicate_of: null });
+
+// ---- staging grid -----------------------------------------------------------------------
+function loadStaged() {
+  try { return JSON.parse(localStorage.getItem("staging") || "[]"); } catch { return []; }
+}
+function persist() {
+  try { localStorage.setItem("staging", JSON.stringify(staging.getData())); } catch { /* not remembered */ }
+  renderCounts();
+}
+
+const listEditor = (key, freetext) => ({
+  editor: "list",
+  editorParams: () => ({ values: lists[key], autocomplete: true, freetext, allowEmpty: true, listOnEmpty: true }),
+});
+
+const staging = sheet("#staging", {
+  title: "صفوف الإدخال",
+  data: loadStaged(),
+  index: "key",
+  height: "62vh",
+  placeholder: "لا توجد صفوف. أضف صفًا، أو ارفع ملف Excel، أو الصق صفوفًا من Excel.",
+  rowFormatter: (row) => {
+    const s = row.getData().status;
+    row.getElement().classList.toggle("row-error", s === "error");
+    row.getElement().classList.toggle("row-duplicate", s === "duplicate");
+  },
+  columns: [
+    { title: "سطر", field: "line", width: 64, headerSort: false },
+    {
+      title: "الحالة", field: "status_label", width: 110, headerSort: true,
+      headerFilter: "list", headerFilterParams: { values: Object.values(STATUS).map(([l]) => l), clearable: true }, headerFilterFunc: "=",
+      formatter: (cell) => `<span class="badge ${STATUS[cell.getRow().getData().status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
+    },
+    {
+      title: "نتيجة التحقق", field: "messages_text", width: 320, headerSort: false,
+      formatter: (cell) => {
+        const d = cell.getRow().getData();
+        return `<div class="msgs">${esc(d.messages_text)}${d.duplicate_of ? ` <a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : ""}</div>`;
+      },
+    },
+    { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 150 },
+    { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 130 },
+    { title: "القطاع", field: "sector", ...listEditor("sectors", false), minWidth: 150 },
+    { title: "الجهة", field: "entity", ...listEditor("entities", true), minWidth: 170 },
+    { title: "الإدارة", field: "department", editor: "input", minWidth: 120 },
+    { title: "المسمى الوظيفي", field: "title", ...listEditor("titles", true), minWidth: 150 },
+    { title: "الجوال", field: "mobile", editor: "input", minWidth: 120 },
+    { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
+    { title: "ملاحظة", field: "note", editor: "input", minWidth: 150 },
+    {
+      title: "", width: 44, headerSort: false, headerFilter: false, hozAlign: "center", download: false, clipboard: false,
+      formatter: () => `<span title="إزالة من القائمة (لا يمس قاعدة البيانات)" style="cursor:pointer;color:var(--bad)">✕</span>`,
+      cellClick: (e, cell) => { cell.getRow().delete().then(persist); },
+    },
+  ],
+});
+
+let checkTimer;
+staging.on("cellEdited", (cell) => {
+  cell.getRow().update(unchecked());
+  persist();
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => checkAll().catch((e) => toast(e.message, true)), 600);
+});
+
+function renderCounts() {
+  const c = { ready: 0, duplicate: 0, error: 0, unchecked: 0 };
+  for (const r of staging.getData()) c[r.status] = (c[r.status] || 0) + 1;
+  $("#counts").innerHTML = Object.entries(c).filter(([, n]) => n)
+    .map(([s, n]) => `<span class="badge ${STATUS[s]?.[1] ?? ""}">${STATUS[s]?.[0] ?? s}: ${n}</span>`).join(" ");
+}
+
+async function checkAll() {
+  const data = staging.getData();
+  if (data.length === 0) return;
+  const result = await api("POST", "/api/rows/check", { rows: data.map(pick) });
+  await staging.updateData(result.map((c) => ({ key: c.key, ...statusFields(c) })));
+  persist();
+}
+
+$("#add-row").onclick = async () => {
+  const row = await staging.addRow({ key: newKey(), ...unchecked() }, true);
+  persist();
+  row.getCell("name_ar").edit();
+};
+
+$("#check").onclick = () => checkAll().then(() => toast("تم التحقق")).catch((e) => toast(e.message, true));
+
+$("#save").onclick = async () => {
+  try {
+    await checkAll();
+    const ready = staging.getData().filter((r) => r.status === "ready");
+    if (ready.length === 0) { toast("لا توجد صفوف جاهزة للحفظ", true); return; }
+    let saved = 0;
+    // Rows from a file are logged with source "excel", typed or pasted rows with "grid".
+    for (const [source, rows] of [["excel", ready.filter((r) => r.line)], ["grid", ready.filter((r) => !r.line)]]) {
+      if (rows.length === 0) continue;
+      const result = await api("POST", "/api/rows/commit", { rows: rows.map(pick), source });
+      for (const r of result) {
+        if (r.status === "saved") { await staging.deleteRow(r.key); saved++; }
+        else await staging.updateRow(r.key, statusFields(r));
+      }
+    }
+    persist();
+    const left = staging.getData().length;
+    toast(`حُفظ ${saved} صف${left ? `، وبقي ${left} في القائمة` : ""}`);
+    await loadLists();
+    loadExisting();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#clear").onclick = () => {
+  if (staging.getData().length && !confirm("إفراغ القائمة؟ الصفوف غير المحفوظة ستُزال من هذا المتصفح (قاعدة البيانات لا تتأثر).")) return;
+  staging.clearData();
+  $("#upload-info").hidden = true;
+  persist();
+};
+
+// ---- Excel upload -----------------------------------------------------------------------
+$("#file").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const res = await api("POST", "/api/import/parse", await file.arrayBuffer());
+    const rows = res.rows.map((r, i) => ({ ...r, key: newKey(), ...statusFields(res.checked[i]) }));
+    await staging.addData(rows, false);
+    persist();
+    const count = (s) => res.checked.filter((c) => c.status === s).length;
+    $("#upload-info").hidden = false;
+    $("#upload-info").innerHTML = `
+      <b>${esc(file.name)}</b> — الورقة «${esc(res.sheet)}»، صف العناوين ${res.header_line}، ${rows.length} صف:
+      <span class="badge ok">جاهز ${count("ready")}</span> <span class="badge warn">مكرر ${count("duplicate")}</span>
+      <span class="badge bad">خطأ ${count("error")}</span>
+      <div class="chips" style="margin-top:8px">${res.columns.map((c) => c.field
+        ? `<span class="badge ok" title="عمود معروف">${esc(c.header)} ✓</span>`
+        : `<span class="badge" title="عمود غير معروف، تم تجاهله">${esc(c.header)} ✗ متجاهل</span>`).join("")}</div>`;
+    toast(`أُضيف ${rows.length} صف من الملف. راجعها ثم اضغط «حفظ الصفوف الجاهزة».`);
+  } catch (err) { toast(err.message, true); }
+};
+
+// ---- paste from Excel (tab-separated text) ----------------------------------------------
+$("#paste-toggle").onclick = () => { $("#paste-panel").hidden = !$("#paste-panel").hidden; $("#paste-text").focus(); };
+$("#paste-add").onclick = async () => {
+  const titles = staging.getColumns().map((c) => c.getDefinition()).filter((d) => FIELDS.includes(d.field));
+  const lines = $("#paste-text").value.replace(/\r/g, "").split("\n").filter((l) => l.trim() !== "");
+  if (lines.length === 0) { toast("لا يوجد نص ملصوق", true); return; }
+  const cells = lines.map((l) => l.split("\t"));
+  // A header row (column titles as in the template) decides the order; otherwise template order.
+  const byTitle = cells[0].map((h) => titles.find((t) => t.title === h.trim())?.field ?? null);
+  const [order, body] = byTitle.filter(Boolean).length >= 2 ? [byTitle, cells.slice(1)] : [FIELDS, cells];
+  const rows = body.map((c) => {
+    const r = { key: newKey(), ...unchecked() };
+    order.forEach((f, i) => { if (f && c[i] !== undefined) r[f] = c[i].trim(); });
+    return r;
+  });
+  await staging.addData(rows, false);
+  $("#paste-text").value = "";
+  $("#paste-panel").hidden = true;
+  persist();
+  await checkAll().catch((e) => toast(e.message, true));
+  toast(`أُضيف ${rows.length} صف`);
+};
+
+// ---- existing data ----------------------------------------------------------------------
+const prepare = (r) => ({ ...r, mobile_display: fmtMobile(r.mobile) });
+const existing = sheet("#existing", {
+  title: "البيانات الحالية",
+  index: "id",
+  height: "68vh",
+  placeholder: "لا توجد بيانات محفوظة بعد.",
+  columns: [
+    { title: "رقم", field: "id", sorter: "number", minWidth: 70 },
+    { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 150 },
+    { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 130 },
+    {
+      title: "القطاع", field: "sector", cssClass: "locked", minWidth: 150,
+      headerFilter: "list", headerFilterParams: { valuesLookup: true, clearable: true }, headerFilterFunc: "=",
+    },
+    { title: "الجهة", field: "entity", cssClass: "locked", minWidth: 170 },
+    { title: "الإدارة", field: "department", cssClass: "locked", minWidth: 120 },
+    { title: "المسمى", field: "title", cssClass: "locked", minWidth: 140 },
+    { title: "الجوال", field: "mobile_display", editor: "input", minWidth: 120 },
+    { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
+    {
+      title: "", width: 60, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => `<a href="person.html?id=${cell.getRow().getData().id}">فتح</a>`,
+    },
+  ],
+});
+
+let restoring = false;
+existing.on("cellEdited", async (cell) => {
+  if (restoring) return;
+  const field = cell.getField() === "mobile_display" ? "mobile" : cell.getField();
+  const id = cell.getRow().getData().id;
+  try {
+    const row = await api("PATCH", `/api/persons/${id}`, { field, value: cell.getValue() ?? "" });
+    await cell.getRow().update(prepare(row));
+    toast("حُفظ التعديل");
+  } catch (e) {
+    restoring = true;
+    cell.restoreOldValue();
+    restoring = false;
+    toast(e.message, true);
+  }
+});
+
+async function loadExisting() {
+  try {
+    const rows = await api("GET", "/api/grid");
+    await existing.replaceData(rows.map(prepare));
+    $("#existing-count").textContent = `(${rows.length})`;
+  } catch (e) { toast(e.message, true); }
+}
+$("#reload").onclick = loadExisting;
+
+// ---- tabs -------------------------------------------------------------------------------
+function showTab(name) {
+  for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("active", b.dataset.tab === name);
+  $("#tab-entry").hidden = name !== "entry";
+  $("#tab-existing").hidden = name !== "existing";
+  (name === "entry" ? staging : existing).redraw(true);
+  history.replaceState(null, "", name === "existing" ? "#existing" : location.pathname);
+}
+for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => showTab(b.dataset.tab);
+
+staging.on("tableBuilt", () => {
+  renderCounts();
+  if (location.hash === "#existing") showTab("existing");
+});
+loadLists().catch((e) => toast(e.message, true));
+existing.on("tableBuilt", loadExisting);
+</script>
+</body>
+</html>

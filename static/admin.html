@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>لوحة الإدارة — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>لوحة مدير المنصة</h1>
+  <p class="sub">في النموذج الأولي يستطيع أي مستخدم استخدام هذه اللوحة. الصلاحيات تأتي في الإصدار الأول. التعديل بالنقر مرتين على الخلية، ولا يوجد حذف: الأرشفة أو الإيقاف بدلًا منه.</p>
+
+  <div class="panel">
+    <h2>طلبات النقل</h2>
+    <div id="transfers"></div>
+  </div>
+
+  <div class="panel">
+    <h2>الجهات</h2>
+    <div class="form-row" style="margin-bottom:12px">
+      <label>القطاع <select id="e-sector"></select></label>
+      <label>اسم الجهة <input id="e-name"></label>
+      <label>أسماء أخرى (يفصل بينها «،») <input id="e-aliases" size="30"></label>
+      <button id="e-add" class="primary">إضافة جهة</button>
+    </div>
+    <div id="entities"></div>
+  </div>
+
+  <div class="two">
+    <div class="panel">
+      <h2>المسميات الوظيفية</h2>
+      <p class="muted" style="font-size:13px">قائمة ثابتة لكل الجهات. المسميات الحالية مؤقتة حتى تُسلَّم المسميات النهائية.</p>
+      <div class="form-row" style="margin-bottom:12px">
+        <label>المسمى <input id="t-name"></label>
+        <button id="t-add" class="primary">إضافة مسمى</button>
+      </div>
+      <div id="titles"></div>
+    </div>
+    <div class="panel">
+      <h2>المستخدمون (تجريبي)</h2>
+      <p class="muted" style="font-size:13px">لا يوجد تسجيل دخول بعد. المستخدم يُختار من أعلى الصفحة ليظهر اسمه في سجل التغييرات.</p>
+      <div class="form-row" style="margin-bottom:12px">
+        <label>الاسم <input id="u-name"></label>
+        <label>الدور <select id="u-role"></select></label>
+        <button id="u-add" class="primary">إضافة مستخدم</button>
+      </div>
+      <div id="users"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>القطاعات</h2>
+    <div id="sectors"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("admin.html");
+let meta;
+const tables = {};
+const idMap = (rows, label = (r) => r.name) => Object.fromEntries(rows.map((r) => [r.id, label(r)]));
+const ENTITY_STATUS = { active: "نشطة", archived: "مؤرشفة" };
+const USER_STATUS = { active: "نشط", disabled: "موقوف" };
+const YES_NO = { 1: "نعم", 0: "لا" };
+
+// One editable sheet per table; each edited cell is saved on its own.
+function makeTable(el, table, title, columns, data) {
+  if (tables[table]) { tables[table].replaceData(data); return; }
+  const t = sheet(el, { title, data, index: "id", maxHeight: "420px", columns });
+  let restoring = false;
+  t.on("cellEdited", async (cell) => {
+    if (restoring) return;
+    try {
+      await api("PATCH", `/api/admin/${table}/${cell.getRow().getData().id}`, { field: cell.getField(), value: cell.getValue() });
+      toast("حُفظ");
+      await refresh();
+    } catch (e) {
+      restoring = true; cell.restoreOldValue(); restoring = false;
+      toast(e.message, true);
+    }
+  });
+  tables[table] = t;
+}
+
+// ---- transfer requests ------------------------------------------------------------------
+const transferStatus = { pending: LABELS.status.pending, approved: LABELS.status.approved, rejected: LABELS.status.rejected };
+const transfers = sheet("#transfers", {
+  title: "طلبات النقل",
+  index: "id",
+  maxHeight: "420px",
+  placeholder: "لا توجد طلبات.",
+  columns: [
+    { title: "الشخص", field: "person", formatter: linkCell((r) => `person.html?id=${r.person_id}`), minWidth: 140 },
+    { title: "من الجهة", field: "from_entity_text", minWidth: 140 },
+    { title: "إلى الجهة", field: "to_entity", minWidth: 140 },
+    { title: "المسمى", field: "to_title_text", minWidth: 130 },
+    { title: "الإدارة", field: "to_department", minWidth: 110 },
+    { title: "ملاحظة", field: "note", minWidth: 120 },
+    { title: "طلبه", field: "requested_by_text", minWidth: 110 },
+    { title: "تاريخ الطلب", field: "requested_text", minWidth: 140 },
+    {
+      title: "الحالة", field: "status", minWidth: 130, ...lookupCol(transferStatus),
+      formatter: (cell) => `<span class="badge ${{ approved: "ok", rejected: "bad" }[cell.getValue()] ?? "warn"}">${esc(transferStatus[cell.getValue()])}</span>`,
+    },
+    { title: "قرّره", field: "decided_by", minWidth: 110 },
+    { title: "تاريخ القرار", field: "decided_text", minWidth: 140 },
+    { title: "ملاحظة القرار", field: "decision_note", minWidth: 120 },
+    {
+      title: "إجراء", field: "id", minWidth: 150, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => (cell.getRow().getData().status === "pending"
+        ? `<button class="primary" data-decide="${cell.getValue()}" data-approve="1">اعتماد</button>
+           <button class="danger" data-decide="${cell.getValue()}" data-approve="0">رفض</button>` : ""),
+    },
+  ],
+});
+
+async function loadTransfers() {
+  const rows = await api("GET", "/api/transfers");
+  await transfers.replaceData(rows.map((t) => ({
+    ...t,
+    from_entity_text: t.from_entity || "—",
+    to_title_text: t.to_title_other ? `${t.to_title}: ${t.to_title_other}` : t.to_title,
+    requested_by_text: t.requested_by || "—",
+    requested_text: fmtDate(t.requested_at),
+    decided_text: fmtDate(t.decided_at),
+  })));
+}
+
+$("#transfers").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-decide]");
+  if (!b) return;
+  const approve = b.dataset.approve === "1";
+  const note = prompt(approve ? "ملاحظة الاعتماد (اختياري)" : "سبب الرفض (اختياري)", "");
+  if (note === null) return;
+  try {
+    await api("POST", `/api/transfers/${b.dataset.decide}/decide`, { approve, note });
+    toast(approve ? "اعتُمد النقل: أُغلق المنصب السابق وفُتح الجديد" : "رُفض الطلب");
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+// ---- reference tables -------------------------------------------------------------------
+async function refresh() {
+  meta = await loadMeta(true);
+  const sectors = idMap(meta.sectors);
+  const users = { "": "—", ...idMap(meta.users) };
+  $("#e-sector").innerHTML = meta.sectors.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  $("#u-role").innerHTML = Object.entries(LABELS.roles).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+
+  makeTable("#entities", "entities", "الجهات", [
+    { title: "الجهة", field: "name", editor: "input", minWidth: 200 },
+    { title: "أسماء أخرى", field: "aliases", editor: "input", minWidth: 200 },
+    { title: "القطاع", field: "sector_id", ...lookupCol(sectors, true), minWidth: 180 },
+    { title: "الأشخاص", field: "persons", sorter: "number", minWidth: 90 },
+    { title: "الحالة", field: "status", ...lookupCol(ENTITY_STATUS, true), minWidth: 110 },
+  ], meta.entities);
+
+  makeTable("#titles", "job_titles", "المسميات الوظيفية", [
+    { title: "الترتيب", field: "sort_order", editor: "number", sorter: "number", minWidth: 90 },
+    { title: "المسمى", field: "name", editor: "input", minWidth: 180 },
+    { title: "مفعّل", field: "active", ...lookupCol(YES_NO), editor: "tickCross", formatter: "tickCross", minWidth: 80 },
+  ], meta.titles);
+
+  makeTable("#users", "users", "المستخدمون", [
+    { title: "الاسم", field: "name", editor: "input", minWidth: 150 },
+    { title: "الدور", field: "role", ...lookupCol(LABELS.roles, true), minWidth: 120 },
+    { title: "الحالة", field: "status", ...lookupCol(USER_STATUS, true), minWidth: 100 },
+  ], meta.users);
+
+  makeTable("#sectors", "sectors", "القطاعات", [
+    { title: "الترتيب", field: "sort_order", editor: "number", sorter: "number", minWidth: 90 },
+    { title: "القطاع", field: "name", editor: "input", minWidth: 280 },
+    { title: "مدير الحساب", field: "account_manager_id", ...lookupCol(users, true), minWidth: 180 },
+  ], meta.sectors);
+
+  await loadTransfers();
+}
+
+async function create(table, body, done) {
+  try { await api("POST", `/api/admin/${table}`, body); done(); toast("أُضيف"); await refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+$("#e-add").onclick = () => create("entities", { sector_id: $("#e-sector").value, name: $("#e-name").value, aliases: $("#e-aliases").value },
+  () => { $("#e-name").value = ""; $("#e-aliases").value = ""; });
+$("#t-add").onclick = () => create("job_titles", { name: $("#t-name").value }, () => { $("#t-name").value = ""; });
+$("#u-add").onclick = () => create("users", { name: $("#u-name").value, role: $("#u-role").value }, () => { $("#u-name").value = ""; });
+
+transfers.on("tableBuilt", () => refresh().catch((e) => toast(e.message, true)));
+</script>
+</body>
+</html>
