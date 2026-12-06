@@ -14,6 +14,11 @@
 //!   --admin <email>   makes the user with this email platform admin (creating it if needed),
 //!                     prints a temporary password, and stops. Use it for the first admin or a
 //!                     lost admin password. The email is the sign-in name.
+//!   --set-password <email|all>
+//!                     reads one line from standard input and makes it the password of that user
+//!                     (or of every active user with an email), with no change asked at sign-in;
+//!                     their sessions end. Then it stops. Example:
+//!                       printf '%s\n' 'the-password' | smart_directory --set-password all
 
 mod api;
 mod auth;
@@ -38,6 +43,8 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
     let admin = args.iter().position(|a| a == "--admin").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let set_password =
+        args.iter().position(|a| a == "--set-password").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let bind = env("BIND", &format!("127.0.0.1:{}", env("PORT", "8080")));
     let db_path = PathBuf::from(env("DB_PATH", "data/directory.db"));
     let backup_dir = PathBuf::from(env("BACKUP_DIR", "data/backups"));
@@ -58,6 +65,41 @@ async fn main() {
             }
             Err(e) => {
                 eprintln!("--admin failed: {}", e.1);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(target) = set_password {
+        use std::io::{BufRead, IsTerminal, Write};
+        if std::io::stdin().is_terminal() {
+            eprint!("New password (visible while typing): ");
+            let _ = std::io::stderr().flush();
+        }
+        let mut line = String::new();
+        if let Err(e) = std::io::stdin().lock().read_line(&mut line) {
+            eprintln!("--set-password failed: cannot read the password from standard input: {e}");
+            std::process::exit(1);
+        }
+        // Windows PowerShell puts a byte-order mark before piped text; it is never part of a password.
+        let password = line.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']);
+        match auth::set_password(&mut conn, &target, password) {
+            Ok(emails) => {
+                println!("Password set for {} user(s); no change is asked at sign-in, and their sessions ended:", emails.len());
+                for email in emails {
+                    println!("  {email}");
+                }
+                if password.chars().count() < auth::MIN_PASSWORD {
+                    println!(
+                        "Warning: this password is shorter than the {} characters the app asks of its users. \
+                         Use it for testing only.",
+                        auth::MIN_PASSWORD
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("--set-password failed: {}", e.1);
                 std::process::exit(1);
             }
         }

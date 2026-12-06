@@ -537,6 +537,23 @@ fn consultant_text(field: &str, raw: &str) -> Result<String, ApiError> {
     }
 }
 
+/// A contract reference identifies one consultant's contract, so two consultants never share one
+/// (assumption 18). Compared like names: case, spaces, punctuation and Arabic letter forms ignored.
+/// Without this, the same consultant could be registered twice, and nothing can be deleted.
+fn ensure_unique_contract(c: &Connection, contract: &str, except: i64) -> Result<(), ApiError> {
+    let owner: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, name FROM consultants WHERE normalize_ar(contract_ref) = normalize_ar(?1) AND id <> ?2 ORDER BY id LIMIT 1",
+            params![contract, except],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match owner {
+        Some((id, name)) => Err(bad(format!("مرجع العقد «{contract}» مسجّل مسبقًا للمستشار «{name}» (رقم {id})"))),
+        None => Ok(()),
+    }
+}
+
 #[derive(Deserialize)]
 struct ConsultantBody {
     #[serde(default)]
@@ -551,6 +568,7 @@ async fn create_consultant(user: User, State(db): State<Db>, Json(b): Json<Consu
     let contract = consultant_text("contract_ref", &b.contract_ref)?;
     let mut c = lock(&db);
     let id = write(&mut c, Some(user.id), "consultants", |tx, _| {
+        ensure_unique_contract(tx, &contract, 0)?;
         tx.execute("INSERT INTO consultants (name, contract_ref) VALUES (?1, ?2)", params![name, contract])?;
         Ok(tx.last_insert_rowid())
     })?;
@@ -564,6 +582,9 @@ async fn patch_consultant(user: User, State(db): State<Db>, Path(id): Path<i64>,
     let value = consultant_text(&b.field, &value_text(&b.value))?;
     let mut c = lock(&db);
     write(&mut c, Some(user.id), "consultants", |tx, _| {
+        if b.field == "contract_ref" {
+            ensure_unique_contract(tx, &value, id)?;
+        }
         let n = tx.execute(&format!("UPDATE consultants SET {} = ?1 WHERE id = ?2", b.field), params![value, id])?;
         if n == 0 {
             return Err(not_found());

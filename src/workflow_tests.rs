@@ -50,6 +50,22 @@ async fn consultants_are_managed_by_crm_and_admin_and_links_are_kept() {
     for body in [json!({ "field": "status", "value": "gone" }), json!({ "field": "created_at", "value": "x" }), json!({ "field": "contract_ref", "value": "" })] {
         assert_eq!(call(&t, "PATCH", &format!("/api/consultants/{k}"), Some(&crm), Some(body.clone())).await.0, StatusCode::BAD_REQUEST, "{body}");
     }
+    // C2: a contract reference belongs to one consultant (assumption 18), also when typed with
+    // other case, spaces or punctuation, on add and on edit. A shared name alone is allowed.
+    let consultants_before: i64 = one(&t, "SELECT count(*) FROM consultants");
+    for contract in ["C-100", " c 100 ", "TEST-001"] {
+        let (s, _, out) =
+            call(&t, "POST", "/api/consultants", Some(&crm), Some(json!({ "name": "مستشار مكرر", "contract_ref": contract }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{contract}: {out}");
+        assert!(out["error"].as_str().unwrap_or_default().contains("مسجّل مسبقًا"), "{out}");
+    }
+    assert_eq!(one::<i64>(&t, "SELECT count(*) FROM consultants"), consultants_before, "nothing was added");
+    let taken = json!({ "field": "contract_ref", "value": "test 001" });
+    assert_eq!(call(&t, "PATCH", &format!("/api/consultants/{k}"), Some(&crm), Some(taken)).await.0, StatusCode::BAD_REQUEST);
+    let own = json!({ "field": "contract_ref", "value": "C-100" });
+    assert_eq!(call(&t, "PATCH", &format!("/api/consultants/{k}"), Some(&crm), Some(own)).await.0, StatusCode::OK, "keeping its own reference");
+    let same_name = json!({ "name": "مستشار جديد", "contract_ref": "C-101" });
+    assert_eq!(call(&t, "POST", "/api/consultants", Some(&crm), Some(same_name)).await.0, StatusCode::OK, "same name, other contract");
 
     // C3: link from the person page; the same open link twice and an inactive consultant are refused.
     let link = |id: i64| json!({ "consultant_id": id });

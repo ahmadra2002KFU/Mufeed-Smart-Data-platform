@@ -28,7 +28,7 @@ use crate::text;
 pub const COOKIE: &str = "sd_session";
 /// The roles of section 10, as stored in users.role.
 pub const ROLES: &[&str] = &["user", "account_manager", "crm", "executive", "admin"];
-const MIN_PASSWORD: usize = 8;
+pub const MIN_PASSWORD: usize = 8;
 const MAX_PASSWORD: usize = 128;
 const TEMP_PASSWORD_LEN: usize = 12;
 /// Wrong passwords in a row before the email is locked, and for how long.
@@ -478,6 +478,50 @@ pub fn bootstrap_admin(conn: &mut Connection, raw_email: &str) -> Result<(String
         Ok(name)
     })?;
     Ok((name, temp))
+}
+
+/// `--set-password <email|all>`: the operator, on the server, gives one user (or every active user
+/// with an email, for `all`) a password they keep: no change is asked at sign-in. Each user gets
+/// a separate hash, and their open sessions end. Only empty and too-long passwords are refused;
+/// the 8-character rule applies to passwords users choose in the app (main.rs warns when shorter).
+/// Returns the emails that got the password.
+pub fn set_password(conn: &mut Connection, target: &str, password: &str) -> Result<Vec<String>, ApiError> {
+    let n = password.chars().count();
+    if n == 0 {
+        return Err(bad("كلمة المرور فارغة"));
+    }
+    if n > MAX_PASSWORD {
+        return Err(bad(format!("كلمة المرور أطول من {MAX_PASSWORD} حرفًا")));
+    }
+    write(conn, None, "setup", |tx, _| {
+        let users: Vec<(i64, String)> = if target.trim() == "all" {
+            tx.prepare(
+                "SELECT id, email FROM users WHERE status = 'active' AND coalesce(email, '') <> '' ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            let email = text::email(target).map_err(bad)?;
+            let found: Option<(i64, String)> = tx
+                .query_row("SELECT id, status FROM users WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match found {
+                None => return Err(bad(format!("لا يوجد مستخدم بالبريد {email}"))),
+                Some((_, status)) if status != "active" => {
+                    return Err(bad(format!("حساب {email} موقوف؛ فعّله من صفحة الإدارة أولًا")));
+                }
+                Some((id, _)) => vec![(id, email)],
+            }
+        };
+        if users.is_empty() {
+            return Err(bad("لا يوجد مستخدم فعّال له بريد إلكتروني"));
+        }
+        for (id, _) in &users {
+            store_password(tx, *id, &hash_password(password)?, false, None)?;
+            end_sessions(tx, *id, None)?;
+        }
+        Ok(users.into_iter().map(|(_, email)| email).collect())
+    })
 }
 
 /// With --demo: every active user that has an email but no password yet gets a temporary one.

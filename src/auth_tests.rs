@@ -436,6 +436,73 @@ fn demo_users_get_one_temporary_password_each() {
     assert!(auth::demo_sign_ins(&mut c).unwrap().is_empty());
 }
 
+/// --set-password all: every active user with an email can sign in with it, no change is asked,
+/// old sessions end and the old password stops working.
+#[tokio::test]
+async fn operator_sets_a_kept_password_for_all() {
+    let t = setup();
+    let old = sign_in(&t, USER, PW).await;
+    let emails = auth::set_password(&mut db::lock(&t.db), "all", "short1").unwrap();
+    let mut expected: Vec<String> = ROLES.iter().map(|(e, _)| e.to_string()).collect();
+    let mut got = emails.clone();
+    expected.sort();
+    got.sort();
+    assert_eq!(got, expected);
+    assert_eq!(call(&t, "GET", "/api/me", Some(&old), None).await.0, StatusCode::UNAUTHORIZED, "old session ended");
+    for (email, _) in ROLES {
+        let hash: String = db::lock(&t.db)
+            .query_row(
+                "SELECT k.password_hash FROM user_credentials k JOIN users u ON u.id = k.user_id WHERE u.email = ?1",
+                [email],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(auth::verify_password("short1", &hash) && !auth::verify_password(PW, &hash), "{email}");
+        let cookie = sign_in(&t, email, "short1").await;
+        let (s, _, me) = call(&t, "GET", "/api/me", Some(&cookie), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(me["must_change"], json!(false), "{email}: no change asked");
+    }
+    // Same password, but each user has an own hash (own salt).
+    let distinct: i64 = one(&t, "SELECT count(DISTINCT password_hash) FROM user_credentials");
+    assert_eq!(distinct, 5);
+}
+
+/// --set-password <email>: one user only; bad targets and passwords change nothing; logged as setup.
+#[test]
+fn operator_sets_a_password_for_one_user() {
+    let mut c = db::open(":memory:", true).unwrap();
+    let count = |c: &rusqlite::Connection| -> i64 {
+        c.query_row("SELECT count(*) FROM user_credentials", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(auth::set_password(&mut c, " Crm@Example.com", "short1").unwrap(), vec!["crm@example.com".to_string()]);
+    assert_eq!(count(&c), 1, "only that user");
+    let (must, source): (i64, String) = c
+        .query_row(
+            "SELECT k.must_change, l.source FROM user_credentials k
+             JOIN change_log l ON l.table_name = 'user_credentials' AND l.row_id = k.rowid",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((must, source.as_str()), (0, "setup"));
+    let log: String = c.query_row("SELECT after FROM change_log WHERE table_name = 'user_credentials'", [], |r| r.get(0)).unwrap();
+    assert!(!log.contains("argon2") && !log.contains("short1"), "the hash and password are never logged: {log}");
+
+    assert!(auth::set_password(&mut c, "nobody@example.com", "short1").is_err(), "unknown email");
+    assert!(auth::set_password(&mut c, "0555000111", "short1").is_err(), "a mobile is not an email");
+    assert!(auth::set_password(&mut c, "", "short1").is_err(), "no target");
+    assert!(auth::set_password(&mut c, "user@example.com", "").is_err(), "empty password");
+    assert!(auth::set_password(&mut c, "user@example.com", &"x".repeat(129)).is_err(), "too long");
+    c.execute("UPDATE users SET status = 'disabled' WHERE email = 'manager@example.com'", []).unwrap();
+    assert!(auth::set_password(&mut c, "manager@example.com", "short1").is_err(), "disabled account");
+    assert_eq!(count(&c), 1, "refused calls change nothing");
+    // `all` skips the disabled account.
+    let all = auth::set_password(&mut c, "all", "short1").unwrap();
+    assert_eq!(all.len(), 4);
+    assert!(!all.contains(&"manager@example.com".to_string()));
+}
+
 /// E3: a database made before users.email existed opens, gets the column, and keeps its rows.
 #[test]
 fn older_database_gets_the_email_column() {
