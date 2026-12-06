@@ -26,7 +26,20 @@
     <h2>البيانات الحالية</h2>
     <div id="current"></div>
     <p class="muted" style="font-size:13px">تعديل الاسم والجوال والبريد من <a href="grid.html#existing">الجدول</a>؛ القيمة القديمة تُغلق ولا تُمسح.
-      الجهة والمسمى والإدارة تتغير بطلب نقل (أسفل الصفحة). أسماء المستشارين تظهر للمخولين فقط، في إصدار لاحق.</p>
+      الجهة والمسمى والإدارة تتغير بطلب نقل (أسفل الصفحة). عدد المستشارين يظهر للجميع، وأسماؤهم لفريق CRM والإدارة التنفيذية ومدير المنصة فقط.</p>
+  </div>
+
+  <!-- Consultants field: only for the roles that see names (the server sends nothing to the others). -->
+  <div id="consultants-panel" class="panel" hidden>
+    <h2>المستشارون المرتبطون</h2>
+    <p class="muted" style="font-size:13px;margin-top:0">وحدة مشروطة بالرأي القانوني: بيانات تجريبية فقط حتى صدوره.
+      الربط وإنهاؤه لفريق CRM ومدير المنصة؛ الربط المنتهي يبقى في السجل. المستشار غير النشط (انتهى عقده) لا يُحسب في العدد ولا يُربط.
+      <a href="consultants.html">كل المستشارين</a></p>
+    <div id="link-form" class="form-row" style="margin-bottom:10px" hidden>
+      <label>المستشار <select id="k-select"></select></label>
+      <button id="k-link" class="primary">ربط بهذا الشخص</button>
+    </div>
+    <div id="person-consultants"></div>
   </div>
 
   <div class="two">
@@ -98,6 +111,8 @@ const current = sheet("#current", {
     { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
     { title: "المستشارون", field: "consultants", minWidth: 105 },
+    // Only filled (and shown) when the server sent the names, i.e. for the roles allowed to see them.
+    { title: "أسماء المستشارين", field: "consultant_names", minWidth: 170, visible: false },
     { title: "الحالة", field: "status_label", formatter: badgeCell((r) => statusKind(r.status)), minWidth: 110 },
     { title: "تاريخ الإضافة", field: "created_text", minWidth: 140 },
     { title: "أضافه", field: "created_by", minWidth: 120 },
@@ -156,6 +171,23 @@ const transfers = sheet("#transfers", {
   ],
 });
 
+const K_STATUS = { active: ["نشط", "ok"], inactive: ["غير نشط (انتهى العقد)", ""] };
+const personConsultants = sheet("#person-consultants", {
+  title: "المستشارون المرتبطون",
+  placeholder: "لا يوجد مستشار مرتبط.",
+  columns: [
+    { title: "المستشار", field: "name", minWidth: 150 },
+    { title: "مرجع العقد", field: "contract_ref", formatter: ltrCell, minWidth: 110 },
+    { title: "حالة المستشار", field: "status_label", formatter: badgeCell((r) => K_STATUS[r.status]?.[1] ?? ""), minWidth: 150 },
+    { title: "ربطه", field: "linked_by_text", minWidth: 120 },
+    { title: "تاريخ الربط", field: "linked_text", minWidth: 140 },
+    {
+      title: "إجراء", field: "link_id", minWidth: 110, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => (can("manage_consultants") ? `<button class="danger" data-end="${cell.getValue()}">إنهاء الربط</button>` : ""),
+    },
+  ],
+});
+
 const log = sheet("#log", {
   title: "سجل التغييرات",
   placeholder: "لا يوجد.",
@@ -174,6 +206,7 @@ const log = sheet("#log", {
 
 // ---- data ---------------------------------------------------------------------------------
 async function load() {
+  await me();
   meta = await loadMeta(true);
   const d = await api("GET", `/api/persons/${id}`);
   const p = d.person;
@@ -181,13 +214,17 @@ async function load() {
   $("#name").textContent = personName(p);
   $("#name-en").textContent = p.name_ar ? p.name_en : "";
   $("#status").innerHTML = p.status === "archived" ? `<span class="badge bad">مؤرشف</span>` : "";
-  $("#archive-btn").hidden = p.status !== "active";
-  $("#restore-btn").hidden = p.status !== "archived";
+  // Archive and restore: platform admin only (the server refuses others too).
+  $("#archive-btn").hidden = p.status !== "active" || !can("archive");
+  $("#restore-btn").hidden = p.status !== "archived" || !can("archive");
 
+  if (d.consultants) current.showColumn("consultant_names");
   await current.replaceData([{
     ...d.current,
     mobile_display: fmtMobile(d.current.mobile),
     consultants: d.consultant_count,
+    // Same rule as the count: active consultants (an inactive one is listed in its own field below).
+    consultant_names: (d.consultants ?? []).filter((k) => k.status === "active").map((k) => k.name).join("، "),
     status_label: LABELS.status[p.status] ?? p.status,
     created_text: fmtDate(p.created_at),
     created_by: p.created_by || "",
@@ -214,7 +251,7 @@ async function load() {
   $("#transfer-form").hidden = !!pending || p.status !== "active";
   $("#transfer-pending").innerHTML = pending
     ? `<p><span class="badge warn">بانتظار الاعتماد</span> إلى ${esc(pending.to_entity)} — ${esc(pending.to_title_other || pending.to_title)}.
-       يُعتمد من <a href="admin.html">لوحة الإدارة</a>.</p>` : "";
+       ${can("approve") ? `يُعتمد من <a href="admin.html">لوحة الإدارة</a>.` : "يعتمده مدير المنصة."}</p>` : "";
   await transfers.replaceData(d.transfers.map((t) => ({
     ...t,
     status_label: LABELS.status[t.status] ?? t.status,
@@ -223,8 +260,15 @@ async function load() {
     decided_text: fmtDate(t.decided_at),
   })));
 
+  // Names for the consultant links in the log (only fetched by the roles that may see them).
+  let logMeta = meta;
+  if (d.consultants) {
+    const k = await api("GET", "/api/consultants");
+    logMeta = { ...meta, consultants: k.consultants };
+    await loadConsultantField(d, k.consultants, p.status);
+  }
   await log.replaceData(d.log.map((l) => {
-    const parts = describeChange(l, meta);
+    const parts = describeChange(l, logMeta);
     return {
       ...l,
       at_text: fmtDate(l.at),
@@ -237,6 +281,40 @@ async function load() {
     };
   }));
 }
+
+// The consultants field: the open links, and for CRM and admin the link form.
+async function loadConsultantField(d, all, personStatus) {
+  const panel = $("#consultants-panel");
+  if (panel.hidden) { panel.hidden = false; personConsultants.redraw(true); }
+  await personConsultants.replaceData(d.consultants.map((k) => ({
+    ...k,
+    status_label: K_STATUS[k.status]?.[0] ?? k.status,
+    linked_by_text: k.linked_by || "—",
+    linked_text: fmtDate(k.linked_at),
+  })));
+  const linked = new Set(d.consultants.map((k) => k.id));
+  const choices = all.filter((k) => k.status === "active" && !linked.has(k.id));
+  $("#link-form").hidden = !can("manage_consultants") || personStatus !== "active";
+  $("#k-select").innerHTML = choices.length
+    ? choices.map((k) => `<option value="${k.id}">${esc(k.name)} (${esc(k.contract_ref)})</option>`).join("")
+    : `<option value="">لا يوجد مستشار نشط غير مرتبط</option>`;
+  $("#k-link").disabled = !choices.length;
+}
+
+$("#k-link").onclick = async () => {
+  try {
+    await api("POST", `/api/persons/${id}/consultants`, { consultant_id: Number($("#k-select").value) });
+    toast("رُبط المستشار");
+    load();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#person-consultants").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-end]");
+  if (!b) return;
+  if (!confirm("إنهاء ربط هذا المستشار بهذا الشخص؟ يبقى الربط السابق في السجل.")) return;
+  try { await api("POST", `/api/consultant-links/${b.dataset.end}/end`); toast("انتهى الربط"); load(); } catch (err) { toast(err.message, true); }
+});
 
 // ---- forms and actions --------------------------------------------------------------------
 function fillTransferForm() {
@@ -283,7 +361,7 @@ $("#restore-btn").onclick = async () => {
 };
 
 // Every sheet must be built before data goes in.
-Promise.all([current, positions, contacts, memos, transfers, log].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
+Promise.all([current, positions, contacts, memos, transfers, personConsultants, log].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
   .then(load)
   .then(fillTransferForm)
   .catch((e) => toast(e.message, true));

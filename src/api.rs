@@ -1,27 +1,50 @@
-//! JSON API. Every write goes through db::write so the change log records who and from where.
-//! The prototype has no login: the acting user comes from the X-User-Id header (picked in the UI).
+//! JSON API. Every handler takes the signed-in user (src/auth.rs) and checks a permission first.
+//! Every write goes through db::write with that user, so the change log records who and from where.
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, header},
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, header},
+    response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tower_http::services::ServeDir;
 
+use crate::auth::{self, AnyUser, Perm, User};
 use crate::db::{ApiError, Db, bad, lock, not_found, row_json, rows_json, write};
 use crate::rows::{self, InRow};
 use crate::text;
 
 type Res = Result<Json<Value>, ApiError>;
 
+/// The whole server: the API, the pages (behind the sign-in check) and the cache header.
+pub fn app(db: Db, static_dir: &str) -> Router {
+    router(db.clone())
+        .fallback_service(ServeDir::new(static_dir))
+        .layer(axum::middleware::from_fn_with_state(db, auth::guard_pages))
+        .layer(axum::middleware::map_response(revalidate))
+}
+
+/// Browsers must check for a newer page, script or style sheet on every load (the answer is a
+/// short 304 when nothing changed), so after an update nobody runs new pages with an old
+/// app.js or style.css.
+async fn revalidate(mut res: Response) -> Response {
+    res.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-cache"));
+    res
+}
+
 pub fn router(db: Db) -> Router {
     Router::new()
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/password", post(change_password))
+        .route("/api/me", get(me))
+        .route("/api/users/{id}/password", post(reset_password))
         .route("/api/meta", get(meta))
         .route("/api/home", get(home))
         .route("/api/search", get(search))
@@ -37,6 +60,13 @@ pub fn router(db: Db) -> Router {
         .route("/api/grid", get(grid))
         .route("/api/rows/check", post(check_rows))
         .route("/api/rows/commit", post(commit_rows))
+        .route("/api/entries", get(list_entries))
+        .route("/api/entries/{id}", patch(patch_entry))
+        .route("/api/entries/{id}/decide", post(decide_entry))
+        .route("/api/consultants", get(list_consultants).post(create_consultant))
+        .route("/api/consultants/{id}", patch(patch_consultant))
+        .route("/api/persons/{id}/consultants", post(link_consultant))
+        .route("/api/consultant-links/{id}/end", post(end_consultant_link))
         .route("/api/import/parse", post(parse_excel))
         .route("/api/template.xlsx", get(template))
         .route("/api/export.xlsx", get(export))
@@ -47,14 +77,70 @@ pub fn router(db: Db) -> Router {
         .with_state(db)
 }
 
-fn actor(h: &HeaderMap) -> Option<i64> {
-    h.get("x-user-id")?.to_str().ok()?.parse().ok()
+// ---- sign-in ----------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LoginBody {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn login(State(db): State<Db>, Json(b): Json<LoginBody>) -> Result<impl IntoResponse, ApiError> {
+    let (token, user) = auth::sign_in(&db, &b.email, &b.password)?;
+    let me = auth::me_json(&lock(&db), &user)?;
+    Ok(([(header::SET_COOKIE, auth::session_cookie(&token))], Json(me)))
+}
+
+/// Works with or without a valid session, so the browser's cookie is always cleared.
+async fn logout(State(db): State<Db>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    auth::sign_out(&db, &headers)?;
+    Ok(([(header::SET_COOKIE, auth::clear_cookie())], Json(json!({ "ok": true }))))
+}
+
+async fn me(AnyUser(user): AnyUser, State(db): State<Db>) -> Res {
+    Ok(Json(auth::me_json(&lock(&db), &user)?))
+}
+
+#[derive(Deserialize)]
+struct PasswordBody {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    new: String,
+}
+
+async fn change_password(AnyUser(user): AnyUser, State(db): State<Db>, Json(b): Json<PasswordBody>) -> Res {
+    auth::change_password(&db, &user, &b.current, &b.new)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The platform admin gives a user a temporary password, shown once on the admin page.
+async fn reset_password(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::Admin)?;
+    let temp = auth::reset_password(&db, &user, id)?;
+    Ok(Json(json!({ "temp_password": temp })))
 }
 
 // ---- reading -----------------------------------------------------------------------------
 
-async fn meta(State(db): State<Db>) -> Res {
+async fn meta(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
+    // Users, their emails and mobiles only for the platform admin, who manages them.
+    let users = if user.can(Perm::Admin) {
+        rows_json(
+            &c,
+            "SELECT u.id, u.name, u.email, u.mobile, u.role, u.sector_id, u.status,
+                    CASE WHEN k.id IS NULL THEN 'none' WHEN k.must_change = 1 THEN 'temporary' ELSE 'set' END AS password_state,
+                    (SELECT max(s.created_at) FROM sessions s WHERE s.user_id = u.id) AS last_sign_in
+             FROM users u LEFT JOIN user_credentials k ON k.user_id = u.id ORDER BY u.id",
+            [],
+        )?
+    } else {
+        Vec::new()
+    };
     Ok(Json(json!({
         "sectors": rows_json(&c, "SELECT s.id, s.name, s.sort_order, s.account_manager_id FROM sectors s ORDER BY s.sort_order", [])?,
         "entities": rows_json(&c,
@@ -63,12 +149,48 @@ async fn meta(State(db): State<Db>) -> Res {
                      WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons
              FROM entities e ORDER BY e.name", [])?,
         "titles": rows_json(&c, "SELECT id, name, sort_order, is_other, active FROM job_titles ORDER BY is_other, sort_order, name", [])?,
-        "users": rows_json(&c, "SELECT id, name, mobile, role, sector_id, status FROM users ORDER BY id", [])?,
+        "users": users,
     })))
 }
 
-async fn home(State(db): State<Db>) -> Res {
+/// Per active entity: active persons, how many fixed job titles are filled, and the fixed titles
+/// nobody holds (NULL when none). Callers add "AND ..." conditions on e.
+const ENTITY_FILL: &str = "
+    SELECT e.id, e.name, e.aliases, e.sector_id,
+           (SELECT count(*) FROM positions p JOIN persons pe ON pe.id = p.person_id
+            WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons,
+           (SELECT count(DISTINCT p.job_title_id) FROM positions p JOIN persons pe ON pe.id = p.person_id
+            JOIN job_titles jt ON jt.id = p.job_title_id
+            WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active' AND jt.is_other = 0 AND jt.active = 1) AS filled_titles,
+           (SELECT group_concat(jt.name, '، ' ORDER BY jt.sort_order, jt.name) FROM job_titles jt
+            WHERE jt.is_other = 0 AND jt.active = 1 AND NOT EXISTS (
+                SELECT 1 FROM positions p JOIN persons pe ON pe.id = p.person_id
+                WHERE p.entity_id = e.id AND p.job_title_id = jt.id AND p.ended_on IS NULL AND pe.status = 'active')) AS vacant_titles
+    FROM entities e WHERE e.status = 'active'";
+
+async fn home(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
+    // Only the approver needs the counts of waiting transfer requests and entries.
+    let (pending, pending_entries): (i64, i64) = if user.can(Perm::Approve) {
+        c.query_row(
+            "SELECT (SELECT count(*) FROM transfer_requests WHERE status = 'pending'),
+                    (SELECT count(*) FROM entries WHERE status = 'pending')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        (0, 0)
+    };
+    // Account manager: the incomplete entities (some fixed title has nobody) of their sectors.
+    let my_incomplete = rows_json(
+        &c,
+        &format!(
+            "SELECT f.*, s.name AS sector FROM ({ENTITY_FILL} AND e.sector_id IN (SELECT id FROM sectors WHERE account_manager_id = ?1)) f
+             JOIN sectors s ON s.id = f.sector_id WHERE f.vacant_titles IS NOT NULL ORDER BY s.sort_order, f.name"
+        ),
+        [user.id],
+    )?;
     let sectors = rows_json(
         &c,
         "SELECT s.id, s.name, u.name AS account_manager,
@@ -78,8 +200,9 @@ async fn home(State(db): State<Db>) -> Res {
          FROM sectors s LEFT JOIN users u ON u.id = s.account_manager_id ORDER BY s.sort_order",
         [],
     )?;
-    let pending: i64 = c.query_row("SELECT count(*) FROM transfer_requests WHERE status = 'pending'", [], |r| r.get(0))?;
-    Ok(Json(json!({ "sectors": sectors, "pending_transfers": pending })))
+    Ok(Json(json!({
+        "sectors": sectors, "pending_transfers": pending, "pending_entries": pending_entries, "my_incomplete": my_incomplete,
+    })))
 }
 
 /// Current row of a person as shown in the grid and in search results.
@@ -96,7 +219,8 @@ const PERSON_ROW: &str = "
     LEFT JOIN sectors s ON s.id = e.sector_id
     LEFT JOIN job_titles jt ON jt.id = pos.job_title_id";
 
-async fn grid(State(db): State<Db>) -> Res {
+async fn grid(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     Ok(Json(json!(rows_json(&c, &format!("{PERSON_ROW} WHERE p.status = 'active' ORDER BY p.id DESC"), [])?)))
 }
@@ -108,7 +232,8 @@ struct SearchQ {
 }
 
 /// Search by name, entity (or alias), department, title, mobile or email. Every word must match.
-async fn search(State(db): State<Db>, Query(q): Query<SearchQ>) -> Res {
+async fn search(user: User, State(db): State<Db>, Query(q): Query<SearchQ>) -> Res {
+    user.need(Perm::Browse)?;
     let tokens = text::search_tokens(&q.q);
     if tokens.is_empty() {
         return Ok(Json(json!([])));
@@ -136,33 +261,21 @@ async fn search(State(db): State<Db>, Query(q): Query<SearchQ>) -> Res {
     Ok(Json(json!(rows)))
 }
 
-async fn sector(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+async fn sector(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     let sector = row_json(
         &c,
         "SELECT s.id, s.name, u.name AS account_manager FROM sectors s LEFT JOIN users u ON u.id = s.account_manager_id WHERE s.id = ?1",
         [id],
     )?;
-    let entities = rows_json(
-        &c,
-        "SELECT e.id, e.name, e.aliases,
-                (SELECT count(*) FROM positions p JOIN persons pe ON pe.id = p.person_id
-                 WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons,
-                (SELECT count(DISTINCT p.job_title_id) FROM positions p JOIN persons pe ON pe.id = p.person_id
-                 JOIN job_titles jt ON jt.id = p.job_title_id
-                 WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active' AND jt.is_other = 0 AND jt.active = 1) AS filled_titles,
-                (SELECT group_concat(jt.name, '، ' ORDER BY jt.sort_order, jt.name) FROM job_titles jt
-                 WHERE jt.is_other = 0 AND jt.active = 1 AND NOT EXISTS (
-                     SELECT 1 FROM positions p JOIN persons pe ON pe.id = p.person_id
-                     WHERE p.entity_id = e.id AND p.job_title_id = jt.id AND p.ended_on IS NULL AND pe.status = 'active')) AS vacant_titles
-         FROM entities e WHERE e.sector_id = ?1 AND e.status = 'active' ORDER BY e.name",
-        [id],
-    )?;
+    let entities = rows_json(&c, &format!("{ENTITY_FILL} AND e.sector_id = ?1 ORDER BY e.name"), [id])?;
     let total_titles: i64 = c.query_row("SELECT count(*) FROM job_titles WHERE is_other = 0 AND active = 1", [], |r| r.get(0))?;
     Ok(Json(json!({ "sector": sector, "entities": entities, "total_titles": total_titles })))
 }
 
-async fn entity(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+async fn entity(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     let entity = row_json(
         &c,
@@ -192,7 +305,8 @@ async fn entity(State(db): State<Db>, Path(id): Path<i64>) -> Res {
     Ok(Json(json!({ "entity": entity, "titles": titles, "persons": persons })))
 }
 
-async fn person(State(db): State<Db>, Path(id): Path<i64>) -> Res {
+async fn person(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     let person = row_json(
         &c,
@@ -216,13 +330,26 @@ async fn person(State(db): State<Db>, Path(id): Path<i64>) -> Res {
          WHERE pos.person_id = ?1 ORDER BY pos.ended_on IS NOT NULL, pos.id DESC",
         [id],
     )?;
-    // Consultant names are never sent here: only the count of open links to active consultants.
+    // Everyone gets the count of open links to active consultants. The names are added only for
+    // the roles allowed to see them; for the others they never leave the server (business rule 3).
     let consultants: i64 = c.query_row(
         "SELECT count(*) FROM consultant_links l JOIN consultants k ON k.id = l.consultant_id
          WHERE l.person_id = ?1 AND l.unlinked_at IS NULL AND k.status = 'active'",
         [id],
         |r| r.get(0),
     )?;
+    let names = user.can(Perm::ConsultantNames);
+    let consultant_names = if names {
+        Some(rows_json(
+            &c,
+            "SELECT l.id AS link_id, k.id, k.name, k.contract_ref, k.status, l.linked_at, u.name AS linked_by
+             FROM consultant_links l JOIN consultants k ON k.id = l.consultant_id LEFT JOIN users u ON u.id = l.linked_by
+             WHERE l.person_id = ?1 AND l.unlinked_at IS NULL ORDER BY k.status, k.name",
+            [id],
+        )?)
+    } else {
+        None
+    };
     let memos = rows_json(
         &c,
         "SELECT m.id, m.body, m.created_at, u.name AS author FROM memos m LEFT JOIN users u ON u.id = m.author_id
@@ -238,25 +365,39 @@ async fn person(State(db): State<Db>, Path(id): Path<i64>) -> Res {
          WHERE t.person_id = ?1 ORDER BY t.id DESC",
         [id],
     )?;
+    // Consultant links appear in the log only for the roles that see consultant names.
+    let links_log = if names {
+        "OR (l.table_name = 'consultant_links' AND l.row_id IN (SELECT id FROM consultant_links WHERE person_id = ?1))"
+    } else {
+        ""
+    };
     let log = rows_json(
         &c,
-        "SELECT l.id, l.at, l.source, l.table_name, l.row_id, l.action, l.before, l.after, u.name AS actor
-         FROM change_log l LEFT JOIN users u ON u.id = l.actor_id
-         WHERE (l.table_name = 'persons' AND l.row_id = ?1)
-            OR (l.table_name = 'positions' AND l.row_id IN (SELECT id FROM positions WHERE person_id = ?1))
-            OR (l.table_name = 'contacts' AND l.row_id IN (SELECT id FROM contacts WHERE person_id = ?1))
-            OR (l.table_name = 'memos' AND l.row_id IN (SELECT id FROM memos WHERE person_id = ?1))
-            OR (l.table_name = 'transfer_requests' AND l.row_id IN (SELECT id FROM transfer_requests WHERE person_id = ?1))
-         ORDER BY l.id DESC",
+        &format!(
+            "SELECT l.id, l.at, l.source, l.table_name, l.row_id, l.action, l.before, l.after, u.name AS actor
+             FROM change_log l LEFT JOIN users u ON u.id = l.actor_id
+             WHERE (l.table_name = 'persons' AND l.row_id = ?1)
+                OR (l.table_name = 'positions' AND l.row_id IN (SELECT id FROM positions WHERE person_id = ?1))
+                OR (l.table_name = 'contacts' AND l.row_id IN (SELECT id FROM contacts WHERE person_id = ?1))
+                OR (l.table_name = 'memos' AND l.row_id IN (SELECT id FROM memos WHERE person_id = ?1))
+                OR (l.table_name = 'transfer_requests' AND l.row_id IN (SELECT id FROM transfer_requests WHERE person_id = ?1))
+                {links_log}
+             ORDER BY l.id DESC"
+        ),
         [id],
     )?;
-    Ok(Json(json!({
+    let mut out = json!({
         "person": person, "current": current, "contacts": contacts, "positions": positions, "consultant_count": consultants,
         "memos": memos, "transfers": transfers, "log": log,
-    })))
+    });
+    if let Some(names) = consultant_names {
+        out["consultants"] = json!(names);
+    }
+    Ok(Json(out))
 }
 
-async fn list_transfers(State(db): State<Db>) -> Res {
+async fn list_transfers(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::Approve)?;
     let c = lock(&db);
     Ok(Json(json!(rows_json(
         &c,
@@ -282,20 +423,209 @@ struct RowsBody {
     source: String,
 }
 
-async fn check_rows(State(db): State<Db>, Json(b): Json<RowsBody>) -> Res {
+async fn check_rows(user: User, State(db): State<Db>, Json(b): Json<RowsBody>) -> Res {
+    user.need(Perm::AddContact)?;
     let c = lock(&db);
     Ok(Json(json!(rows::check(&c, &b.rows)?)))
 }
 
-/// Manual entry needs no approval: ready rows become active straight away (decision #2).
-async fn commit_rows(State(db): State<Db>, headers: HeaderMap, Json(b): Json<RowsBody>) -> Res {
-    let source = if b.source == "excel" { "excel" } else { "grid" };
+/// Rows typed by hand need no approval: ready rows become active straight away (decision #2).
+/// Rows from Excel (a file, or pasted from Excel) wait for the platform admin (FR-06), except the
+/// platform admin's own (assumption 16). The page says where its rows came from.
+async fn commit_rows(user: User, State(db): State<Db>, Json(b): Json<RowsBody>) -> Res {
+    user.need(Perm::AddContact)?;
+    let excel = b.source == "excel";
     let mut c = lock(&db);
-    let out = write(&mut c, actor(&headers), source, |tx, actor| rows::commit(tx, actor, &b.rows))?;
+    let out = if excel && !user.can(Perm::Approve) {
+        write(&mut c, Some(user.id), "excel", |tx, actor| rows::submit(tx, actor, "excel", &b.rows))?
+    } else {
+        let source = if excel { "excel" } else { "grid" };
+        write(&mut c, Some(user.id), source, |tx, actor| rows::commit(tx, actor, &b.rows))?
+    };
     Ok(Json(json!(out)))
 }
 
-async fn parse_excel(State(db): State<Db>, body: Bytes) -> Res {
+// ---- entries waiting for the platform admin (FR-06) ------------------------------------------
+
+/// Every sent entry with its result. Everyone sees them (they may browse all data anyway), so an
+/// employee sees whether their rows were approved or why they were rejected. A waiting entry also
+/// carries its check as it would be on approval now.
+async fn list_entries(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::Browse)?;
+    let c = lock(&db);
+    let mut list = rows_json(
+        &c,
+        "SELECT en.id, en.source, en.line, en.name_ar, en.name_en, en.sector, en.entity, en.department, en.title,
+                en.mobile, en.email, en.note, en.status, en.submitted_at, en.decided_at, en.decision_note, en.person_id,
+                en.submitted_by AS submitted_by_id, su.name AS submitted_by, du.name AS decided_by
+         FROM entries en LEFT JOIN users su ON su.id = en.submitted_by LEFT JOIN users du ON du.id = en.decided_by
+         ORDER BY en.status <> 'pending', en.id DESC LIMIT 2000",
+        [],
+    )?;
+    let checks = rows::check_waiting(&c)?;
+    for e in &mut list {
+        let id = e["id"].as_i64().unwrap_or_default();
+        if let Some(check) = checks.get(&id) {
+            e["check"] = json!(check);
+        }
+    }
+    Ok(Json(json!(list)))
+}
+
+/// The platform admin corrects a waiting entry before deciding. Returns the entry checked again.
+async fn patch_entry(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
+    user.need(Perm::Approve)?;
+    let mut c = lock(&db);
+    write(&mut c, Some(user.id), "approval", |tx, _| rows::edit_entry(tx, id, &b.field, &value_text(&b.value)))?;
+    let check = rows::check_waiting(&c)?.remove(&id);
+    Ok(Json(json!({ "ok": true, "check": check })))
+}
+
+/// Approve: the entry becomes a person (checked again first). Reject: nothing is created.
+async fn decide_entry(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<DecideBody>) -> Res {
+    user.need(Perm::Approve)?;
+    let mut c = lock(&db);
+    let person_id = write(&mut c, Some(user.id), "approval", |tx, actor| {
+        if b.approve {
+            rows::approve_entry(tx, id, actor).map(Some)
+        } else {
+            rows::reject_entry(tx, id, actor, &b.note).map(|_| None)
+        }
+    })?;
+    Ok(Json(json!({ "ok": true, "person_id": person_id })))
+}
+
+// ---- consultants (FR-11; legally conditional: test data only) --------------------------------
+
+/// The consultants and the open links. For the roles that may see names only.
+async fn list_consultants(user: User, State(db): State<Db>) -> Res {
+    user.need(Perm::ConsultantNames)?;
+    let c = lock(&db);
+    let consultants = rows_json(
+        &c,
+        "SELECT k.id, k.name, k.contract_ref, k.status, k.created_at,
+                (SELECT count(*) FROM consultant_links l JOIN persons p ON p.id = l.person_id
+                 WHERE l.consultant_id = k.id AND l.unlinked_at IS NULL AND p.status = 'active') AS persons
+         FROM consultants k ORDER BY k.status, k.name",
+        [],
+    )?;
+    let links = rows_json(
+        &c,
+        &format!(
+            "SELECT l.id, l.consultant_id, k.name AS consultant, k.status AS consultant_status, l.linked_at, u.name AS linked_by,
+                    r.id AS person_id, CASE WHEN r.name_ar <> '' THEN r.name_ar ELSE r.name_en END AS person,
+                    r.entity_id, r.entity, r.sector, r.title, r.status AS person_status
+             FROM consultant_links l JOIN consultants k ON k.id = l.consultant_id LEFT JOIN users u ON u.id = l.linked_by
+             JOIN ({PERSON_ROW}) r ON r.id = l.person_id
+             WHERE l.unlinked_at IS NULL ORDER BY k.name, person"
+        ),
+        [],
+    )?;
+    Ok(Json(json!({ "consultants": consultants, "links": links })))
+}
+
+/// Only consultants with a contract are recorded (business rule 5): name and contract reference
+/// are both required.
+fn consultant_text(field: &str, raw: &str) -> Result<String, ApiError> {
+    let v = text::clean(raw);
+    match field {
+        "name" if v.is_empty() => Err(bad("اسم المستشار مطلوب")),
+        "contract_ref" if v.is_empty() => Err(bad("مرجع العقد مطلوب؛ لا يُسجَّل إلا مستشار له عقد ساري")),
+        "status" if v != "active" && v != "inactive" => Err(bad("الحالة غير صحيحة")),
+        "name" | "contract_ref" | "status" => Ok(v),
+        _ => Err(bad("هذا الحقل لا يُعدَّل")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConsultantBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    contract_ref: String,
+}
+
+async fn create_consultant(user: User, State(db): State<Db>, Json(b): Json<ConsultantBody>) -> Res {
+    user.need(Perm::ManageConsultants)?;
+    let name = consultant_text("name", &b.name)?;
+    let contract = consultant_text("contract_ref", &b.contract_ref)?;
+    let mut c = lock(&db);
+    let id = write(&mut c, Some(user.id), "consultants", |tx, _| {
+        tx.execute("INSERT INTO consultants (name, contract_ref) VALUES (?1, ?2)", params![name, contract])?;
+        Ok(tx.last_insert_rowid())
+    })?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// Name, contract reference, or status. Setting a consultant inactive (contract ended) keeps their
+/// links, which stop counting (assumption 9) and can no longer be added.
+async fn patch_consultant(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
+    user.need(Perm::ManageConsultants)?;
+    let value = consultant_text(&b.field, &value_text(&b.value))?;
+    let mut c = lock(&db);
+    write(&mut c, Some(user.id), "consultants", |tx, _| {
+        let n = tx.execute(&format!("UPDATE consultants SET {} = ?1 WHERE id = ?2", b.field), params![value, id])?;
+        if n == 0 {
+            return Err(not_found());
+        }
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LinkBody {
+    consultant_id: i64,
+}
+
+async fn link_consultant(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<LinkBody>) -> Res {
+    user.need(Perm::ManageConsultants)?;
+    let mut c = lock(&db);
+    write(&mut c, Some(user.id), "consultants", |tx, actor| {
+        if person_status(tx, id)? != "active" {
+            return Err(bad("لا يمكن ربط مستشار بشخص مؤرشف"));
+        }
+        let status: Option<String> = tx
+            .query_row("SELECT status FROM consultants WHERE id = ?1", [b.consultant_id], |r| r.get(0))
+            .optional()?;
+        match status.as_deref() {
+            None => return Err(not_found()),
+            Some("active") => {}
+            Some(_) => return Err(bad("هذا المستشار غير نشط (انتهى عقده)؛ لا يُربط")),
+        }
+        let open: bool = tx.query_row(
+            "SELECT count(*) > 0 FROM consultant_links WHERE consultant_id = ?1 AND person_id = ?2 AND unlinked_at IS NULL",
+            params![b.consultant_id, id],
+            |r| r.get(0),
+        )?;
+        if open {
+            return Err(bad("هذا المستشار مرتبط بهذا الشخص مسبقًا"));
+        }
+        tx.execute(
+            "INSERT INTO consultant_links (consultant_id, person_id, linked_by) VALUES (?1, ?2, ?3)",
+            params![b.consultant_id, id, actor],
+        )?;
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Ends a link (unlinked_at). The row stays, so the history of who was linked is kept.
+async fn end_consultant_link(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::ManageConsultants)?;
+    let mut c = lock(&db);
+    write(&mut c, Some(user.id), "consultants", |tx, _| {
+        let n = tx.execute("UPDATE consultant_links SET unlinked_at = datetime('now') WHERE id = ?1 AND unlinked_at IS NULL", [id])?;
+        if n == 0 {
+            return Err(bad("هذا الربط غير موجود أو منتهٍ مسبقًا"));
+        }
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn parse_excel(user: User, State(db): State<Db>, body: Bytes) -> Res {
+    user.need(Perm::AddContact)?;
     if body.is_empty() {
         return Err(bad("الملف فارغ"));
     }
@@ -313,12 +643,14 @@ fn xlsx_response(bytes: Vec<u8>, file: &str) -> impl IntoResponse {
     )
 }
 
-async fn template(State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+async fn template(user: User, State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     Ok(xlsx_response(rows::workbook(&c, false)?, "contacts-template.xlsx"))
 }
 
-async fn export(State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+async fn export(user: User, State(db): State<Db>) -> Result<impl IntoResponse, ApiError> {
+    user.need(Perm::Browse)?;
     let c = lock(&db);
     Ok(xlsx_response(rows::workbook(&c, true)?, "contacts-export.xlsx"))
 }
@@ -334,7 +666,8 @@ struct SheetBody {
 
 /// "تنزيل Excel" under every table: the page sends what the table shows (visible columns,
 /// filtered and sorted rows) and gets it back as an .xlsx file. Nothing is read from the database.
-async fn sheet(Json(b): Json<SheetBody>) -> Result<impl IntoResponse, ApiError> {
+async fn sheet(user: User, Json(b): Json<SheetBody>) -> Result<impl IntoResponse, ApiError> {
+    user.need(Perm::Browse)?;
     if b.columns.is_empty() {
         return Err(bad("لا توجد أعمدة للتنزيل"));
     }
@@ -365,9 +698,10 @@ fn person_status(c: &Connection, id: i64) -> Result<String, ApiError> {
 /// Edits basic fields from the grid. Position fields (entity, title, department) are changed only
 /// through a transfer request, so the position history stays correct.
 /// A changed mobile or email closes the old value (kept in history) and opens the new one.
-async fn patch_person(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
+async fn patch_person(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
+    user.need(Perm::AddContact)?;
     let mut c = lock(&db);
-    write(&mut c, actor(&headers), "grid", |tx, actor| {
+    write(&mut c, Some(user.id), "grid", |tx, actor| {
         if person_status(tx, id)? != "active" {
             return Err(bad("لا يمكن تعديل شخص مؤرشف؛ استعده أولًا"));
         }
@@ -426,9 +760,11 @@ async fn patch_person(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i
     Ok(Json(row_json(&c, &format!("{PERSON_ROW} WHERE p.id = ?1"), [id])?))
 }
 
-async fn set_status(db: &Db, headers: &HeaderMap, id: i64, from: &str, to: &str) -> Res {
+/// Archive and restore are for the platform admin only (assumption #13).
+async fn set_status(db: &Db, user: &User, id: i64, from: &str, to: &str) -> Res {
+    user.need(Perm::Archive)?;
     let mut c = lock(db);
-    write(&mut c, actor(headers), "manual", |tx, _| {
+    write(&mut c, Some(user.id), "manual", |tx, _| {
         let n = tx.execute("UPDATE persons SET status = ?1 WHERE id = ?2 AND status = ?3", params![to, id, from])?;
         if n == 0 {
             return Err(bad("الحالة الحالية لا تسمح بهذا الإجراء"));
@@ -439,12 +775,12 @@ async fn set_status(db: &Db, headers: &HeaderMap, id: i64, from: &str, to: &str)
 }
 
 /// Archive instead of delete: the person disappears from search and the grid, the record stays.
-async fn archive(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
-    set_status(&db, &headers, id, "active", "archived").await
+async fn archive(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    set_status(&db, &user, id, "active", "archived").await
 }
 
-async fn restore(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
-    set_status(&db, &headers, id, "archived", "active").await
+async fn restore(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    set_status(&db, &user, id, "archived", "active").await
 }
 
 #[derive(Deserialize)]
@@ -453,7 +789,8 @@ struct MemoBody {
 }
 
 /// Memos are append-only: a correction is a new memo.
-async fn add_memo(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<MemoBody>) -> Res {
+async fn add_memo(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<MemoBody>) -> Res {
+    user.need(Perm::Memo)?;
     let body = b.body.trim().to_string();
     if body.is_empty() {
         return Err(bad("نص المذكرة فارغ"));
@@ -462,7 +799,7 @@ async fn add_memo(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>,
         return Err(bad("المذكرة أطول من 5000 حرف"));
     }
     let mut c = lock(&db);
-    write(&mut c, actor(&headers), "manual", |tx, actor| {
+    write(&mut c, Some(user.id), "manual", |tx, actor| {
         person_status(tx, id)?;
         tx.execute("INSERT INTO memos (person_id, body, author_id) VALUES (?1, ?2, ?3)", params![id, body, actor])?;
         Ok(())
@@ -484,9 +821,10 @@ struct TransferBody {
     note: String,
 }
 
-async fn request_transfer(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<TransferBody>) -> Res {
+async fn request_transfer(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<TransferBody>) -> Res {
+    user.need(Perm::RequestTransfer)?;
     let mut c = lock(&db);
-    write(&mut c, actor(&headers), "manual", |tx, actor| {
+    write(&mut c, Some(user.id), "manual", |tx, actor| {
         if person_status(tx, id)? != "active" {
             return Err(bad("لا يمكن نقل شخص مؤرشف"));
         }
@@ -527,10 +865,11 @@ struct DecideBody {
 }
 
 /// Approving closes the open position today and opens the new one today; memos and the log stay
-/// with the person. In the prototype anyone can decide (no permissions yet).
-async fn decide_transfer(State(db): State<Db>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<DecideBody>) -> Res {
+/// with the person. Only the platform admin decides.
+async fn decide_transfer(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<DecideBody>) -> Res {
+    user.need(Perm::Approve)?;
     let mut c = lock(&db);
-    write(&mut c, actor(&headers), "transfer", |tx, actor| {
+    write(&mut c, Some(user.id), "transfer", |tx, actor| {
         let (person, entity, title, title_other, department, status): (i64, i64, i64, String, String, String) = tx
             .query_row(
                 "SELECT person_id, to_entity_id, to_job_title_id, to_title_other, to_department, status
@@ -569,7 +908,7 @@ fn admin_editable(table: &str, field: &str) -> bool {
         ("entities", "name" | "aliases" | "sector_id" | "status")
             | ("job_titles", "name" | "sort_order" | "active")
             | ("sectors", "name" | "sort_order" | "account_manager_id")
-            | ("users", "name" | "mobile" | "role" | "sector_id" | "status")
+            | ("users", "name" | "email" | "mobile" | "role" | "sector_id" | "status")
     )
 }
 
@@ -605,10 +944,50 @@ fn ensure_unique_name(c: &Connection, table: &str, name: &str, except: i64) -> R
     if taken { Err(bad(format!("الاسم «{name}» مستخدم مسبقًا"))) } else { Ok(()) }
 }
 
-async fn admin_create(State(db): State<Db>, headers: HeaderMap, Path(table): Path<String>, Json(b): Json<HashMap<String, Value>>) -> Res {
+/// A user's email in stored form (lower case), refused when empty (it is the sign-in name) or taken.
+fn user_email(c: &Connection, raw: &str, user_id: i64) -> Result<String, ApiError> {
+    if raw.trim().is_empty() {
+        return Err(bad("البريد الإلكتروني مطلوب؛ هو اسم الدخول"));
+    }
+    let email = text::email(raw).map_err(bad)?;
+    let taken: bool =
+        c.query_row("SELECT count(*) > 0 FROM users WHERE email = ?1 AND id <> ?2", params![email, user_id], |r| r.get(0))?;
+    if taken {
+        return Err(bad("هذا البريد مسجّل لمستخدم آخر"));
+    }
+    Ok(email)
+}
+
+/// A user's mobile is optional (WhatsApp will need it later); when given, stored form and unique.
+fn user_mobile(c: &Connection, raw: &str, user_id: i64) -> Result<Option<String>, ApiError> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mobile = text::mobile(raw).map_err(bad)?;
+    let taken: bool =
+        c.query_row("SELECT count(*) > 0 FROM users WHERE mobile = ?1 AND id <> ?2", params![mobile, user_id], |r| r.get(0))?;
+    if taken {
+        return Err(bad("هذا الرقم مسجّل لمستخدم آخر"));
+    }
+    Ok(Some(mobile))
+}
+
+fn user_role(role: &str) -> Result<String, ApiError> {
+    match role {
+        "" => Ok("user".into()),
+        r if auth::ROLES.contains(&r) => Ok(r.into()),
+        _ => Err(bad("دور غير معروف")),
+    }
+}
+
+async fn admin_create(user: User, State(db): State<Db>, Path(table): Path<String>, Json(b): Json<HashMap<String, Value>>) -> Res {
+    user.need(Perm::Admin)?;
     let field = |k: &str| b.get(k).map(value_text).map(|s| text::clean(&s)).unwrap_or_default();
+    // A new user gets a temporary password, shown once to the admin (hashed before the lock).
+    let temp = if table == "users" { Some(auth::temp_password()?) } else { None };
+    let hash = temp.as_deref().map(auth::hash_password).transpose()?;
     let mut c = lock(&db);
-    let id = write(&mut c, actor(&headers), "admin", |tx, actor| {
+    let id = write(&mut c, Some(user.id), "admin", |tx, actor| {
         match table.as_str() {
             "entities" => {
                 let name = field("name");
@@ -633,31 +1012,56 @@ async fn admin_create(State(db): State<Db>, headers: HeaderMap, Path(table): Pat
                 if name.is_empty() {
                     return Err(bad("الاسم مطلوب"));
                 }
-                let role = match field("role").as_str() {
-                    "" => "user".to_string(),
-                    r => r.to_string(),
+                let role = user_role(&field("role"))?;
+                let email = user_email(tx, &field("email"), 0)?;
+                let mobile = user_mobile(tx, &field("mobile"), 0)?;
+                let sector: Option<i64> = match field("sector_id").as_str() {
+                    "" => None,
+                    s => Some(s.parse().map_err(|_| bad("القطاع غير صحيح"))?),
                 };
-                tx.execute("INSERT INTO users (name, role) VALUES (?1, ?2)", params![name, role])?;
+                tx.execute(
+                    "INSERT INTO users (name, email, mobile, role, sector_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![name, email, mobile, role, sector],
+                )?;
+                let id = tx.last_insert_rowid();
+                if let Some(hash) = &hash {
+                    auth::store_password(tx, id, hash, true, actor)?;
+                }
+                return Ok(id);
             }
             _ => return Err(bad("لا يمكن الإضافة إلى هذا الجدول")),
         }
         Ok(tx.last_insert_rowid())
     })?;
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": id, "temp_password": temp })))
 }
 
-async fn admin_patch(
-    State(db): State<Db>,
-    headers: HeaderMap,
-    Path((table, id)): Path<(String, i64)>,
-    Json(b): Json<FieldValue>,
-) -> Res {
+async fn admin_patch(user: User, State(db): State<Db>, Path((table, id)): Path<(String, i64)>, Json(b): Json<FieldValue>) -> Res {
+    user.need(Perm::Admin)?;
     if !admin_editable(&table, &b.field) {
         return Err(bad("هذا الحقل لا يُعدَّل من لوحة الإدارة"));
     }
-    let value = sql_value(&b.field, &b.value);
+    let mut value = sql_value(&b.field, &b.value);
     let mut c = lock(&db);
-    write(&mut c, actor(&headers), "admin", |tx, _| {
+    write(&mut c, Some(user.id), "admin", |tx, _| {
+        match (table.as_str(), b.field.as_str()) {
+            ("users", "email") => value = SqlValue::Text(user_email(tx, &value_text(&b.value), id)?),
+            ("users", "mobile") => value = user_mobile(tx, &value_text(&b.value), id)?.map(SqlValue::Text).unwrap_or(SqlValue::Null),
+            ("users", "role") => value = SqlValue::Text(user_role(&value_text(&b.value))?),
+            ("sectors", "account_manager_id") => {
+                if let SqlValue::Integer(manager) = value {
+                    let ok: bool = tx.query_row(
+                        "SELECT count(*) > 0 FROM users WHERE id = ?1 AND role = 'account_manager' AND status = 'active'",
+                        [manager],
+                        |r| r.get(0),
+                    )?;
+                    if !ok {
+                        return Err(bad("مدير الحساب يجب أن يكون مستخدمًا نشطًا بدور «مدير حساب»"));
+                    }
+                }
+            }
+            _ => {}
+        }
         if b.field == "name" && (table == "entities" || table == "job_titles") {
             ensure_unique_name(tx, &table, &value_text(&b.value), id)?;
         }
@@ -670,6 +1074,18 @@ async fn admin_patch(
         let n = tx.execute(&format!("UPDATE {table} SET {} = ?1 WHERE id = ?2", b.field), params![value, id])?;
         if n == 0 {
             return Err(not_found());
+        }
+        if table == "users" {
+            // Somebody must always be able to manage the platform.
+            let admins: i64 =
+                tx.query_row("SELECT count(*) FROM users WHERE role = 'admin' AND status = 'active'", [], |r| r.get(0))?;
+            if admins == 0 {
+                return Err(bad("يجب أن يبقى مدير منصة نشط واحد على الأقل"));
+            }
+            // A disabled account stops at once (business rule 4): its sessions end now.
+            if b.field == "status" && value == SqlValue::Text("disabled".into()) {
+                auth::end_sessions(tx, id, None)?;
+            }
         }
         Ok(())
     })?;

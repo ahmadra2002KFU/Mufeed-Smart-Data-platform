@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>المستشارون — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/css/tabulator.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>مستشارو تطوير الأعمال</h1>
+  <p class="sub">لفريق CRM والإدارة التنفيذية ومدير المنصة فقط. الإضافة والتعديل والربط لفريق CRM ومدير المنصة؛ الإدارة التنفيذية تطّلع فقط.</p>
+  <p class="badge warn" style="display:inline-block;padding:6px 12px;margin:0 0 12px">وحدة مشروطة بالرأي القانوني المكتوب: بيانات تجريبية فقط حتى صدوره.</p>
+
+  <div class="panel">
+    <h2>سجل المستشارين</h2>
+    <p class="muted" style="font-size:13px;margin-top:0">لا يُسجَّل إلا مستشار له عقد ساري: الاسم ومرجع العقد مطلوبان.
+      عند انتهاء العقد اجعل حالته «غير نشط»: تبقى روابطه في السجل، ولا تُحسب في عدد المستشارين، ولا يُربط من جديد. لا يوجد حذف.</p>
+    <div id="add-form" class="form-row" style="margin-bottom:12px" hidden>
+      <label>اسم المستشار <input id="k-name"></label>
+      <label>مرجع العقد <input id="k-contract" dir="ltr" size="16"></label>
+      <button id="k-add" class="primary">إضافة مستشار</button>
+    </div>
+    <div id="consultants"></div>
+  </div>
+
+  <div class="panel">
+    <h2>الروابط القائمة</h2>
+    <p class="muted" style="font-size:13px;margin-top:0">كل ربط قائم بين مستشار وشخص. الربط الجديد يُضاف من صفحة الشخص («المستشارون المرتبطون»).
+      اضغط عدد الأشخاص في سجل المستشارين لعرض روابطه هنا.</p>
+    <div id="links-only" class="toolbar" hidden>
+      <span>روابط «<b id="links-only-name"></b>» فقط.</span>
+      <button id="links-all">عرض كل الروابط</button>
+    </div>
+    <div id="links"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
+<script src="app.js"></script>
+<script>
+renderHeader("consultants.html");
+const K_STATUS = { active: "نشط", inactive: "غير نشط (انتهى العقد)" };
+let manage = false;
+
+const consultants = sheet("#consultants", {
+  title: "سجل المستشارين",
+  index: "id",
+  maxHeight: "420px",
+  placeholder: "لا يوجد مستشارون.",
+  columns: [
+    { title: "رقم", field: "id", sorter: "number", width: 70 },
+    // Editors are on only for CRM and the platform admin (the server refuses others anyway).
+    { title: "المستشار", field: "name", editor: "input", editable: () => manage, minWidth: 180 },
+    { title: "مرجع العقد", field: "contract_ref", editor: "input", editable: () => manage, formatter: ltrCell, minWidth: 130 },
+    {
+      title: "الحالة", field: "status", ...lookupCol(K_STATUS, true), editable: () => manage, minWidth: 160,
+      formatter: (cell) => `<span class="badge ${cell.getValue() === "active" ? "ok" : ""}">${esc(K_STATUS[cell.getValue()] ?? cell.getValue())}</span>`,
+    },
+    {
+      title: "الأشخاص المرتبطون", field: "persons", sorter: "number", minWidth: 140,
+      formatter: (cell) => `<a href="#links" data-consultant="${cell.getRow().getData().id}">${cell.getValue()}</a>`,
+    },
+    { title: "تاريخ التسجيل", field: "created_text", minWidth: 140 },
+  ],
+});
+
+const links = sheet("#links", {
+  title: "روابط المستشارين",
+  index: "id",
+  maxHeight: "460px",
+  placeholder: "لا توجد روابط قائمة.",
+  columns: [
+    { title: "المستشار", field: "consultant", minWidth: 160 },
+    { title: "حالة المستشار", field: "consultant_status_label", minWidth: 150 },
+    { title: "الشخص", field: "person", formatter: linkCell((r) => `person.html?id=${r.person_id}`), minWidth: 150 },
+    { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 160 },
+    { title: "القطاع", field: "sector", minWidth: 140 },
+    { title: "المسمى", field: "title", minWidth: 130 },
+    { title: "ربطه", field: "linked_by_text", minWidth: 120 },
+    { title: "تاريخ الربط", field: "linked_text", minWidth: 140 },
+    {
+      title: "إجراء", field: "id", minWidth: 110, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => (manage ? `<button class="danger" data-end="${cell.getValue()}">إنهاء الربط</button>` : ""),
+    },
+  ],
+});
+
+async function load() {
+  await me();
+  manage = can("manage_consultants");
+  $("#add-form").hidden = !manage;
+  const d = await api("GET", "/api/consultants");
+  await consultants.replaceData(d.consultants.map((k) => ({ ...k, created_text: fmtDate(k.created_at) })));
+  await links.replaceData(d.links.map((l) => ({
+    ...l,
+    consultant_status_label: K_STATUS[l.consultant_status] ?? l.consultant_status,
+    person: l.person_status === "archived" ? `${l.person} (مؤرشف)` : l.person,
+    linked_by_text: l.linked_by || "—",
+    linked_text: fmtDate(l.linked_at),
+  })));
+}
+
+let restoring = false;
+consultants.on("cellEdited", async (cell) => {
+  if (restoring) return;
+  try {
+    await api("PATCH", `/api/consultants/${cell.getRow().getData().id}`, { field: cell.getField(), value: cell.getValue() ?? "" });
+    toast("حُفظ");
+    await load();
+  } catch (e) {
+    restoring = true; cell.restoreOldValue(); restoring = false;
+    toast(e.message, true);
+  }
+});
+
+$("#k-add").onclick = async () => {
+  try {
+    await api("POST", "/api/consultants", { name: $("#k-name").value, contract_ref: $("#k-contract").value });
+    $("#k-name").value = ""; $("#k-contract").value = "";
+    toast("أُضيف المستشار");
+    await load();
+  } catch (e) { toast(e.message, true); }
+};
+
+// The count of linked persons shows that consultant's links only. It filters by the consultant's
+// id: the text filter in the column header matches word by word, so similar names would match too.
+function linksOf(k) {
+  if (k) links.setFilter("consultant_id", "=", k.id);
+  else links.clearFilter();
+  $("#links-only").hidden = !k;
+  $("#links-only-name").textContent = k?.name ?? "";
+}
+$("#links-all").onclick = () => linksOf(null);
+$("#consultants").addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-consultant]");
+  if (!a) return;
+  e.preventDefault();
+  linksOf(consultants.getRow(Number(a.dataset.consultant)).getData());
+  $("#links").scrollIntoView({ behavior: "smooth" });
+});
+
+$("#links").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-end]");
+  if (!b) return;
+  if (!confirm("إنهاء هذا الربط؟ يبقى في سجل الشخص.")) return;
+  try { await api("POST", `/api/consultant-links/${b.dataset.end}/end`); toast("انتهى الربط"); await load(); } catch (err) { toast(err.message, true); }
+});
+
+Promise.all([consultants, links].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
+  .then(load)
+  .catch((e) => toast(e.message, true));
+</script>
+</body>
+</html>

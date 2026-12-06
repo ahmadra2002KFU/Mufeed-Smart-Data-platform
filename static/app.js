@@ -10,15 +10,12 @@ function param(name) {
   return new URLSearchParams(location.search).get(name);
 }
 
-// The prototype has no login: the chosen test user is remembered in this browser only.
-function currentUser() {
-  try { return localStorage.getItem("userId") || ""; } catch { return ""; }
-}
+const onLoginPage = () => location.pathname.endsWith("/login.html");
 
+// The session is an HttpOnly cookie the browser sends by itself; scripts never see it.
+// 401 = not signed in (or the session ended): go to the sign-in page and come back after.
 async function api(method, url, body) {
   const headers = {};
-  const uid = currentUser();
-  if (uid) headers["X-User-Id"] = uid;
   let payload;
   if (body instanceof ArrayBuffer || body instanceof Blob) {
     payload = body;
@@ -29,8 +26,38 @@ async function api(method, url, body) {
   }
   const res = await fetch(url, { method, headers, body: payload });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !onLoginPage()) {
+    location.href = `login.html?next=${encodeURIComponent(location.pathname + location.search)}`;
+  }
   if (!res.ok) throw new Error(data.error || `خطأ ${res.status}`);
   return data;
+}
+
+// The signed-in user: { id, name, role, must_change, perms: [...], managed_sectors: [...] }.
+// Permissions only hide what the user cannot do; the server checks every call itself.
+let ME = null;
+function me() {
+  me.promise ??= api("GET", "/api/me").then((m) => (ME = m));
+  return me.promise;
+}
+const can = (perm) => !!ME?.perms.includes(perm);
+
+// Shows a secret (a temporary password) once, with a copy button.
+function showSecret(title, text, secret) {
+  const d = document.createElement("dialog");
+  d.className = "secret";
+  d.innerHTML = `
+    <h2>${esc(title)}</h2>
+    <p>${esc(text)}</p>
+    <div class="secret-value" dir="ltr">${esc(secret)}</div>
+    <div class="toolbar"><button type="button" class="primary" data-copy>نسخ</button><button type="button" data-close>إغلاق</button></div>`;
+  document.body.append(d);
+  d.querySelector("[data-copy]").onclick = async () => {
+    try { await navigator.clipboard.writeText(secret); toast("نُسخت"); } catch { toast("حدّدها وانسخها يدويًا", true); }
+  };
+  d.querySelector("[data-close]").onclick = () => d.close();
+  d.addEventListener("close", () => d.remove());
+  d.showModal();
 }
 
 function toast(msg, bad = false) {
@@ -69,23 +96,34 @@ function personName(p) {
 
 const LABELS = {
   roles: { user: "مستخدم", account_manager: "مدير حساب", crm: "فريق CRM", executive: "الإدارة التنفيذية", admin: "مدير المنصة" },
-  sources: { grid: "الجدول", excel: "ملف Excel", manual: "يدوي", admin: "لوحة الإدارة", transfer: "اعتماد نقل", seed: "بيانات تجريبية", external: "خارج النظام" },
-  tables: { persons: "بيانات الشخص", positions: "المنصب", contacts: "وسيلة تواصل", memos: "مذكرة", transfer_requests: "طلب نقل" },
+  sources: {
+    grid: "الجدول", excel: "ملف Excel", approval: "اعتماد إدخال", manual: "يدوي", admin: "لوحة الإدارة", transfer: "اعتماد نقل",
+    consultants: "المستشارون", seed: "بيانات تجريبية", account: "حساب المستخدم", setup: "إعداد الخادم", external: "خارج النظام",
+  },
+  tables: {
+    persons: "بيانات الشخص", positions: "المنصب", contacts: "وسيلة تواصل", memos: "مذكرة", transfer_requests: "طلب نقل",
+    consultant_links: "ربط مستشار",
+  },
   fields: {
     name_ar: "الاسم بالعربية", name_en: "الاسم بالإنجليزية", status: "الحالة", entity_id: "الجهة", job_title_id: "المسمى",
     title_other: "المسمى (أخرى)", department: "الإدارة", started_on: "من", ended_on: "إلى", kind: "النوع", value: "القيمة",
     valid_from: "ساري من", valid_to: "ساري إلى", body: "النص", to_entity_id: "الجهة الجديدة", to_job_title_id: "المسمى الجديد",
     to_title_other: "المسمى (أخرى)", to_department: "الإدارة الجديدة", note: "ملاحظة", decision_note: "ملاحظة القرار",
-    decided_at: "تاريخ القرار",
+    decided_at: "تاريخ القرار", consultant_id: "المستشار", linked_at: "تاريخ الربط", unlinked_at: "انتهاء الربط",
   },
-  status: { active: "نشط", archived: "مؤرشف", pending: "بانتظار الاعتماد", approved: "معتمد", rejected: "مرفوض" },
+  status: {
+    active: "نشط", archived: "مؤرشف", pending: "بانتظار الاعتماد", approved: "معتمد", rejected: "مرفوض",
+    inactive: "غير نشط (انتهى العقد)", disabled: "موقوف",
+  },
   kinds: { mobile: "جوال", email: "بريد" },
 };
 
+// [page, label, permission needed to see the link]
 const NAV = [
-  ["index.html", "الرئيسية والبحث"],
-  ["grid.html", "الجدول والإدخال"],
-  ["admin.html", "لوحة الإدارة"],
+  ["index.html", "الرئيسية والبحث", "browse"],
+  ["grid.html", "الجدول والإدخال", "add_contact"],
+  ["consultants.html", "المستشارون", "consultant_names"],
+  ["admin.html", "لوحة الإدارة", "admin"],
 ];
 
 let META = null;
@@ -100,27 +138,30 @@ async function renderHeader(active) {
   // Same title block as the project documents: name on the right, Mufeed logo on the left.
   header.innerHTML = `
     <a class="brand" href="index.html"><small>شركة مفيد · منصة داخلية</small><b>دليل العملاء الذكي</b></a>
-    <nav>${NAV.map(([href, label]) => `<a href="${href}" class="${href === active ? "active" : ""}">${label}</a>`).join("")}</nav>
-    <label>المستخدم الحالي <select id="user-pick"><option value="">— بدون —</option></select></label>
+    <nav></nav>
+    <div class="who"></div>
     <a class="logo" href="index.html" title="مفيد"><img src="logo.png" alt="مفيد MUFEED"></a>`;
   const note = document.createElement("div");
   note.className = "proto-note";
-  note.textContent = "نموذج أولي: بيانات تجريبية، ودون تسجيل دخول أو صلاحيات. اختيار المستخدم يحدد اسم من يُسجَّل في سجل التغييرات فقط.";
+  note.textContent = "نموذج أولي: البيانات تجريبية.";
   document.body.prepend(header, note);
   const footer = document.createElement("footer");
   footer.className = "foot";
   footer.textContent = "شركة مفيد · دليل العملاء الذكي · نموذج أولي";
   document.body.append(footer);
   try {
-    const meta = await loadMeta();
-    const pick = $("#user-pick");
-    for (const u of meta.users.filter((u) => u.status === "active")) {
-      pick.insertAdjacentHTML("beforeend", `<option value="${u.id}">${esc(u.name)}</option>`);
-    }
-    pick.value = currentUser();
-    pick.addEventListener("change", () => {
-      try { localStorage.setItem("userId", pick.value); } catch { /* private mode: not remembered */ }
-    });
+    const m = await me();
+    if (m.must_change) { location.href = "login.html?change=1"; return; }
+    $("nav", header).innerHTML = NAV.filter(([, , perm]) => can(perm))
+      .map(([href, label]) => `<a href="${href}" class="${href === active ? "active" : ""}">${label}</a>`).join("");
+    const here = encodeURIComponent(location.pathname + location.search);
+    $(".who", header).innerHTML = `
+      <span class="who-name"><b>${esc(m.name)}</b><small>${esc(LABELS.roles[m.role] ?? m.role)}</small></span>
+      <a href="login.html?change=1&next=${here}">تغيير كلمة المرور</a>
+      <button type="button" class="sign-out">خروج</button>`;
+    $(".sign-out", header).onclick = async () => {
+      try { await api("POST", "/api/auth/logout"); } finally { location.href = "login.html"; }
+    };
   } catch (e) {
     toast(e.message, true);
   }
@@ -132,11 +173,15 @@ async function renderHeader(active) {
 function describeChange(entry, meta) {
   const before = entry.before ? JSON.parse(entry.before) : {};
   const after = JSON.parse(entry.after);
-  const skip = new Set(["id", "person_id", "created_by", "created_at", "author_id", "requested_by", "requested_at", "decided_by", "from_position_id"]);
+  const skip = new Set([
+    "id", "person_id", "created_by", "created_at", "author_id", "requested_by", "requested_at", "decided_by", "from_position_id", "linked_by",
+  ]);
   const show = (k, v) => {
     if (v === null || v === "" || v === undefined) return "—";
     if (k === "entity_id" || k === "to_entity_id") return meta?.entities.find((e) => e.id === v)?.name ?? String(v);
     if (k === "job_title_id" || k === "to_job_title_id") return meta?.titles.find((t) => t.id === v)?.name ?? String(v);
+    // Consultant names only reach the pages of the roles allowed to see them (meta.consultants).
+    if (k === "consultant_id") return meta?.consultants?.find((c) => c.id === v)?.name ?? `رقم ${v}`;
     if (k === "value" && after.kind === "mobile") return fmtMobile(v);
     if (k === "kind") return LABELS.kinds[v] ?? v;
     if (k === "status") return LABELS.status[v] ?? v;

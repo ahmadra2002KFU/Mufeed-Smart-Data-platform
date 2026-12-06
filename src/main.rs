@@ -1,32 +1,33 @@
 //! Smart Client Directory (دليل العملاء الذكي) — prototype server.
 //!
 //! Settings (environment variables):
-//!   BIND        address to listen on      (default 127.0.0.1:PORT)
-//!   PORT        port when BIND is not set (default 8080)
-//!   DB_PATH     SQLite file               (default data/directory.db)
-//!   BACKUP_DIR  daily copies              (default data/backups)
-//!   STATIC_DIR  web pages                 (default static)
-//! Flag: --demo  loads made-up test data when the database has no persons yet.
+//!   BIND           address to listen on               (default 127.0.0.1:PORT)
+//!   PORT           port when BIND is not set          (default 8080)
+//!   DB_PATH        SQLite file                        (default data/directory.db)
+//!   BACKUP_DIR     daily copies                       (default data/backups)
+//!   STATIC_DIR     web pages                          (default static)
+//!   SESSION_HOURS  how long a sign-in lasts           (default 12)
+//!   COOKIE_SECURE  1 = send the sign-in cookie over HTTPS only (set it when behind HTTPS)
+//! Flags:
+//!   --demo            loads made-up test data when the database has no persons yet, and prints a
+//!                     temporary password for every test user that has none
+//!   --admin <email>   makes the user with this email platform admin (creating it if needed),
+//!                     prints a temporary password, and stops. Use it for the first admin or a
+//!                     lost admin password. The email is the sign-in name.
 
 mod api;
+mod auth;
+#[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
+mod test_util;
+#[cfg(test)]
+mod workflow_tests;
 mod db;
 mod rows;
 mod text;
 
-use axum::{
-    http::{HeaderValue, header::CACHE_CONTROL},
-    response::Response,
-};
 use std::{path::PathBuf, sync::Arc, sync::Mutex, time::Duration};
-use tower_http::services::ServeDir;
-
-/// Browsers must check for a newer page, script or style sheet on every load (the answer is a
-/// short 304 when nothing changed), so after an update nobody runs new pages with an old
-/// app.js or style.css.
-async fn revalidate(mut res: Response) -> Response {
-    res.headers_mut().entry(CACHE_CONTROL).or_insert(HeaderValue::from_static("no-cache"));
-    res
-}
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -34,7 +35,9 @@ fn env(key: &str, default: &str) -> String {
 
 #[tokio::main]
 async fn main() {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let admin = args.iter().position(|a| a == "--admin").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let bind = env("BIND", &format!("127.0.0.1:{}", env("PORT", "8080")));
     let db_path = PathBuf::from(env("DB_PATH", "data/directory.db"));
     let backup_dir = PathBuf::from(env("BACKUP_DIR", "data/backups"));
@@ -43,7 +46,40 @@ async fn main() {
     if let Some(dir) = db_path.parent() {
         std::fs::create_dir_all(dir).expect("cannot create the database folder");
     }
-    let conn = db::open(&db_path.to_string_lossy(), demo).expect("cannot open the database");
+    let mut conn = db::open(&db_path.to_string_lossy(), demo).expect("cannot open the database");
+
+    if let Some(email) = admin {
+        match auth::bootstrap_admin(&mut conn, &email) {
+            Ok((name, temp)) => {
+                println!("Platform admin: {name}");
+                println!("  sign in with email {}", text::email(&email).unwrap_or_default());
+                println!("  temporary password: {temp}");
+                println!("  (shown once; a new password must be set at the first sign-in)");
+            }
+            Err(e) => {
+                eprintln!("--admin failed: {}", e.1);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if demo {
+        match auth::demo_sign_ins(&mut conn) {
+            Ok(list) if !list.is_empty() => {
+                println!("Test sign-ins (temporary passwords, shown once; each user sets a new one at the first sign-in):");
+                for (email, name, role, temp) in list {
+                    println!("  {email}  {temp}  {role}  {name}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("test sign-ins failed: {}", e.1),
+        }
+    }
+    if !auth::admin_can_sign_in(&conn).unwrap_or(false) {
+        eprintln!("No platform admin can sign in yet. Stop the server and run it once with: --admin <email>");
+    }
+
     let db: db::Db = Arc::new(Mutex::new(conn));
 
     // Daily backup: checked at start-up and then every hour; one file per day.
@@ -59,9 +95,7 @@ async fn main() {
         }
     });
 
-    let app = api::router(db)
-        .fallback_service(ServeDir::new(&static_dir))
-        .layer(axum::middleware::map_response(revalidate));
+    let app = api::app(db, &static_dir);
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("cannot listen on BIND address");
     println!("Smart Client Directory on http://{bind}  (database: {})", db_path.display());
     axum::serve(listener, app).await.expect("server stopped");

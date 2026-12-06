@@ -57,8 +57,63 @@ header.top nav { display: flex; gap: 4px; flex: 1; flex-wrap: wrap; }
 header.top nav a { color: var(--navy); padding: 6px 12px; border-radius: 6px; font-weight: 500; }
 header.top nav a:hover { background: var(--stripe); text-decoration: none; }
 header.top nav a.active { background: var(--card); font-weight: 700; box-shadow: inset 0 -2px 0 var(--violet); }
-header.top label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
 header.top .logo img { height: 48px; width: auto; display: block; }
+/* signed-in user: name and role, change password, sign out */
+header.top .who { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+header.top .who-name { display: flex; flex-direction: column; line-height: 1.3; }
+header.top .who-name b { color: var(--navy); font-size: 14px; }
+header.top .who-name small { color: var(--violet-deep); font-weight: 600; }
+header.top .who button { padding: 4px 12px; font-size: 13px; }
+
+/* ---- sign-in page: one card with the documents' title block ---- */
+body.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(180deg, var(--card) 0%, #fff 60%);
+  padding: 24px 16px;
+}
+.login-card {
+  width: 100%;
+  max-width: 400px;
+  margin: 0;
+  padding: 28px 28px 22px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--violet);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 28px rgba(30, 0, 112, .08);
+}
+.login-brand { display: flex; align-items: center; gap: 14px; padding-bottom: 16px; margin-bottom: 18px; border-bottom: 1px solid var(--line); }
+.login-brand img { height: 52px; width: auto; }
+.login-brand div { display: flex; flex-direction: column; line-height: 1.3; color: var(--navy); }
+.login-brand small { font-size: 12px; font-weight: 700; color: var(--violet-deep); }
+.login-brand b { font-size: 20px; }
+.login-card h1 { font-size: 20px; margin-bottom: 14px; }
+.login-card form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); margin-bottom: 12px; }
+.login-card form label[hidden] { display: none; }
+.login-card input { font-size: 16px; padding: 9px 12px; }
+.login-card button.primary { width: 100%; padding: 10px; font-size: 16px; }
+.login-card .toolbar { margin: 4px 0 0; }
+.login-card .toolbar button.primary { width: auto; flex: 1; }
+.login-help { font-size: 12px; margin: 12px 0 0; }
+.form-error { background: var(--bad-soft); color: var(--bad); border-radius: 6px; padding: 8px 10px; font-size: 13px; margin: 0 0 12px; }
+
+/* ---- a secret shown once (temporary password) ---- */
+dialog.secret { border: 1px solid var(--line); border-top: 4px solid var(--violet); border-radius: var(--radius); padding: 20px 22px; max-width: 440px; color: var(--ink); }
+dialog.secret::backdrop { background: rgba(8, 6, 45, .45); }
+dialog.secret .secret-value {
+  font: 600 22px/1.4 Consolas, "Courier New", monospace;
+  letter-spacing: 2px;
+  text-align: center;
+  background: var(--card);
+  border: 1px dashed var(--violet);
+  border-radius: 6px;
+  padding: 10px;
+  margin: 12px 0 16px;
+  user-select: all;
+}
 
 /* the prototype note uses the documents' callout style (lavender, violet edge) */
 .proto-note {

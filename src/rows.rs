@@ -1,5 +1,6 @@
 //! New contact rows from the Excel-like grid or an uploaded Excel file:
-//! column matching, validation (with duplicate detection), saving, and the .xlsx template/export.
+//! column matching, validation (with duplicate detection), saving, the review queue for Excel
+//! entries (FR-06), and the .xlsx template/export.
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use crate::db::{ApiError, bad, rows_json};
+use crate::db::{ApiError, bad, not_found, rows_json};
 use crate::text::{self, normalize};
 
 /// Column headers the upload recognises, per field. The first header of each field is the one
@@ -47,7 +48,13 @@ pub struct InRow {
     pub mobile: String,
     pub email: String,
     pub note: String,
+    /// Set by the server when the row is a waiting entry (table entries), never by a request.
+    #[serde(skip)]
+    pub entry_id: Option<i64>,
 }
+
+/// The fields of a row as typed, in the order of the entries table.
+pub const ROW_FIELDS: &[&str] = &["name_ar", "name_en", "sector", "entity", "department", "title", "mobile", "email", "note"];
 
 impl InRow {
     fn display_name(&self) -> String {
@@ -84,7 +91,7 @@ impl InRow {
 }
 
 /// Result per row. status: "ready" (will be saved), "duplicate" or "error" (will not be saved),
-/// "saved" (after commit).
+/// "saved" (after commit), "submitted" (sent to the review queue, see `submit`).
 #[derive(Serialize, Debug)]
 pub struct Checked {
     pub key: String,
@@ -92,6 +99,7 @@ pub struct Checked {
     pub messages: Vec<String>,
     pub duplicate_of: Option<i64>,
     pub person_id: Option<i64>,
+    pub entry_id: Option<i64>,
 }
 
 enum EntityRef {
@@ -113,6 +121,8 @@ struct Lookups {
     sector_names: HashMap<i64, String>,
     titles: HashMap<String, i64>, // normalised title -> id (active titles)
     other_title: i64,
+    /// "kind:value" -> (entry id, name) for the mobiles and emails of waiting entries.
+    waiting: HashMap<String, (i64, String)>,
 }
 
 fn load_lookups(conn: &Connection) -> Result<Lookups, ApiError> {
@@ -146,7 +156,23 @@ fn load_lookups(conn: &Connection) -> Result<Lookups, ApiError> {
         titles.insert(normalize(&r.get::<_, String>(1)?), r.get(0)?);
     }
     let other_title = conn.query_row("SELECT id FROM job_titles WHERE is_other = 1", [], |r| r.get(0))?;
-    Ok(Lookups { entities, sectors, sector_names, titles, other_title })
+    // Waiting entries keep the row as typed, so their contacts are normalised here. The first
+    // entry with a value keeps it (ordered by id), like the first row of a list.
+    let mut waiting = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, CASE WHEN name_ar <> '' THEN name_ar ELSE name_en END, mobile, email FROM entries
+         WHERE status = 'pending' ORDER BY id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, name, mobile, email): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        for (kind, value) in [("mobile", text::mobile(&mobile)), ("email", text::email(&email))] {
+            if let Ok(v) = value {
+                waiting.entry(format!("{kind}:{v}")).or_insert((id, name.clone()));
+            }
+        }
+    }
+    Ok(Lookups { entities, sectors, sector_names, titles, other_title, waiting })
 }
 
 fn open_contact_owner(conn: &Connection, kind: &str, value: &str) -> rusqlite::Result<Option<(i64, String, String)>> {
@@ -175,7 +201,14 @@ fn check_with_plans(conn: &Connection, rows: &[InRow]) -> Result<(Vec<Checked>, 
         let mut duplicate_msgs: Vec<String> = Vec::new();
 
         if row.is_empty() {
-            out.push(Checked { key: row.key.clone(), status: "error", messages: vec!["الصف فارغ".into()], duplicate_of: None, person_id: None });
+            out.push(Checked {
+                key: row.key.clone(),
+                status: "error",
+                messages: vec!["الصف فارغ".into()],
+                duplicate_of: None,
+                person_id: None,
+                entry_id: row.entry_id,
+            });
             plans.push(None);
             continue;
         }
@@ -264,6 +297,13 @@ fn check_with_plans(conn: &Connection, rows: &[InRow]) -> Result<(Vec<Checked>, 
                         let archived = if status == "archived" { " (مؤرشف)" } else { "" };
                         duplicate_msgs.push(format!("{label} مسجّل مسبقًا للشخص «{name}»{archived} رقم {pid}"));
                         duplicate_of.get_or_insert(pid);
+                    } else if let Some((eid, name)) = lk
+                        .waiting
+                        .get(&format!("{kind}:{v}"))
+                        .filter(|(eid, _)| row.entry_id.is_none_or(|own| *eid < own))
+                    {
+                        // An earlier waiting entry has it: this row would be the same person.
+                        duplicate_msgs.push(format!("{label} مرسل للاعتماد في الإدخال رقم {eid} («{name}»)"));
                     } else if let Some(other) = seen_contacts.get(&format!("{kind}:{v}")) {
                         duplicate_msgs.push(format!("{label} مكرر مع {other} في نفس القائمة"));
                     }
@@ -303,7 +343,7 @@ fn check_with_plans(conn: &Connection, rows: &[InRow]) -> Result<(Vec<Checked>, 
         let mut messages = errors;
         messages.extend(duplicate_msgs);
         messages.extend(notes);
-        out.push(Checked { key: row.key.clone(), status, messages, duplicate_of, person_id: None });
+        out.push(Checked { key: row.key.clone(), status, messages, duplicate_of, person_id: None, entry_id: row.entry_id });
         plans.push(plan);
     }
     Ok((out, plans))
@@ -315,6 +355,8 @@ pub fn check(conn: &Connection, rows: &[InRow]) -> Result<Vec<Checked>, ApiError
 
 /// Validates again inside the write transaction and saves every "ready" row.
 /// Rows with errors or duplicates are returned with their messages and are not saved.
+/// `actor` is recorded as the creator of every row made (person, position, contacts, a new
+/// entity) and as the author of the note's memo: the person who entered the data.
 pub fn commit(tx: &Transaction, actor: Option<i64>, rows: &[InRow]) -> Result<Vec<Checked>, ApiError> {
     let (mut checked, plans) = check_with_plans(tx, rows)?;
     let mut created_entities: HashMap<String, i64> = HashMap::new();
@@ -362,6 +404,134 @@ pub fn commit(tx: &Transaction, actor: Option<i64>, rows: &[InRow]) -> Result<Ve
         checked[i].person_id = Some(person_id);
     }
     Ok(checked)
+}
+
+// ---- review queue for Excel entries (FR-06) --------------------------------------------------
+
+/// Sends every "ready" row to the review queue (table entries) as typed. Nothing else is created.
+/// Rows with errors or duplicates are returned with their messages and are not sent.
+pub fn submit(tx: &Transaction, actor: Option<i64>, source: &str, rows: &[InRow]) -> Result<Vec<Checked>, ApiError> {
+    let (mut checked, plans) = check_with_plans(tx, rows)?;
+    for (i, plan) in plans.iter().enumerate() {
+        if plan.is_none() {
+            continue;
+        }
+        let r = &rows[i];
+        tx.execute(
+            "INSERT INTO entries (source, line, name_ar, name_en, sector, entity, department, title, mobile, email, note, submitted_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                source,
+                r.line,
+                text::clean(&r.name_ar),
+                text::clean(&r.name_en),
+                text::clean(&r.sector),
+                text::clean(&r.entity),
+                text::clean(&r.department),
+                text::clean(&r.title),
+                r.mobile.trim(),
+                r.email.trim(),
+                r.note.trim(),
+                actor
+            ],
+        )?;
+        checked[i].status = "submitted";
+        checked[i].entry_id = Some(tx.last_insert_rowid());
+    }
+    Ok(checked)
+}
+
+/// A waiting entry as a row to check or save. None when it does not exist.
+fn entry_row(conn: &Connection, id: i64) -> Result<Option<(InRow, String, Option<i64>)>, ApiError> {
+    Ok(conn
+        .query_row(
+            "SELECT line, name_ar, name_en, sector, entity, department, title, mobile, email, note, status, submitted_by
+             FROM entries WHERE id = ?1",
+            [id],
+            |r| {
+                let row = InRow {
+                    key: id.to_string(),
+                    line: r.get(0)?,
+                    name_ar: r.get(1)?,
+                    name_en: r.get(2)?,
+                    sector: r.get(3)?,
+                    entity: r.get(4)?,
+                    department: r.get(5)?,
+                    title: r.get(6)?,
+                    mobile: r.get(7)?,
+                    email: r.get(8)?,
+                    note: r.get(9)?,
+                    entry_id: Some(id),
+                };
+                Ok((row, r.get(10)?, r.get(11)?))
+            },
+        )
+        .optional()?)
+}
+
+/// The check result of every waiting entry, keyed by entry id, as it would be on approval now.
+pub fn check_waiting(conn: &Connection) -> Result<HashMap<i64, Checked>, ApiError> {
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM entries WHERE status = 'pending' ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = HashMap::new();
+    for id in ids {
+        // One at a time, as each is approved on its own (an earlier entry is found through the
+        // waiting list, not through the same batch).
+        if let Some((row, _, _)) = entry_row(conn, id)? {
+            if let Some(c) = check(conn, &[row])?.pop() {
+                out.insert(id, c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The platform admin corrects one field of a waiting entry. The value is kept as typed.
+pub fn edit_entry(tx: &Transaction, id: i64, field: &str, value: &str) -> Result<(), ApiError> {
+    if !ROW_FIELDS.contains(&field) {
+        return Err(bad("هذا الحقل لا يُعدَّل"));
+    }
+    let Some((_, status, _)) = entry_row(tx, id)? else { return Err(not_found()) };
+    if status != "pending" {
+        return Err(bad("تم البت في هذا الإدخال مسبقًا"));
+    }
+    let value = if field == "note" { value.trim().to_string() } else { text::clean(value) };
+    tx.execute(&format!("UPDATE entries SET {field} = ?1 WHERE id = ?2"), params![value, id])?;
+    Ok(())
+}
+
+/// Approves a waiting entry: checks it again and saves it like a typed row, with the employee who
+/// sent it as its creator. A row that is no longer ready (for example the same mobile was saved
+/// meanwhile) is refused with the reasons. Returns the new person's id.
+pub fn approve_entry(tx: &Transaction, id: i64, approver: Option<i64>) -> Result<i64, ApiError> {
+    let Some((row, status, submitted_by)) = entry_row(tx, id)? else { return Err(not_found()) };
+    if status != "pending" {
+        return Err(bad("تم البت في هذا الإدخال مسبقًا"));
+    }
+    let result = commit(tx, submitted_by, std::slice::from_ref(&row))?.pop().ok_or_else(not_found)?;
+    let Some(person_id) = result.person_id else {
+        return Err(bad(format!("لا يمكن اعتماده: {}", result.messages.join(" · "))));
+    };
+    tx.execute(
+        "UPDATE entries SET status = 'approved', decided_by = ?1, decided_at = datetime('now'), person_id = ?2 WHERE id = ?3",
+        params![approver, person_id, id],
+    )?;
+    Ok(person_id)
+}
+
+/// Rejects a waiting entry. Nothing is created; the entry stays with the reason (assumption 17).
+pub fn reject_entry(tx: &Transaction, id: i64, approver: Option<i64>, note: &str) -> Result<(), ApiError> {
+    let Some((_, status, _)) = entry_row(tx, id)? else { return Err(not_found()) };
+    if status != "pending" {
+        return Err(bad("تم البت في هذا الإدخال مسبقًا"));
+    }
+    tx.execute(
+        "UPDATE entries SET status = 'rejected', decided_by = ?1, decided_at = datetime('now'), decision_note = ?2 WHERE id = ?3",
+        params![approver, note.trim(), id],
+    )?;
+    Ok(())
 }
 
 // ---- reading an uploaded file ------------------------------------------------------------

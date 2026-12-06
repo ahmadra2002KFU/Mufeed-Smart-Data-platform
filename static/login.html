@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="logo.png">
+  <title>تسجيل الدخول — دليل العملاء الذكي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="login-page">
+<main class="login-card">
+  <div class="login-brand">
+    <img src="logo.png" alt="مفيد MUFEED">
+    <div><small>شركة مفيد · منصة داخلية</small><b>دليل العملاء الذكي</b></div>
+  </div>
+
+  <form id="sign-in" novalidate>
+    <h1>تسجيل الدخول</h1>
+    <label>البريد الإلكتروني
+      <input id="email" type="email" inputmode="email" dir="ltr" autocomplete="username" placeholder="name@mufeed.com" required>
+    </label>
+    <label>كلمة المرور
+      <input id="password" type="password" dir="ltr" autocomplete="current-password" required>
+    </label>
+    <p class="form-error" role="alert" hidden></p>
+    <button class="primary" type="submit">دخول</button>
+    <p class="muted login-help">نسيت كلمة المرور؟ اطلب من مدير المنصة كلمة مرور مؤقتة جديدة.</p>
+  </form>
+
+  <form id="change" novalidate hidden>
+    <h1>تغيير كلمة المرور</h1>
+    <p id="change-why" class="muted"></p>
+    <label id="current-wrap">كلمة المرور الحالية
+      <input id="current" type="password" dir="ltr" autocomplete="current-password" required>
+    </label>
+    <label>كلمة المرور الجديدة (8 أحرف على الأقل)
+      <input id="new" type="password" dir="ltr" autocomplete="new-password" minlength="8" required>
+    </label>
+    <label>أعد كتابة كلمة المرور الجديدة
+      <input id="confirm" type="password" dir="ltr" autocomplete="new-password" required>
+    </label>
+    <p class="form-error" role="alert" hidden></p>
+    <div class="toolbar">
+      <button class="primary" type="submit">حفظ كلمة المرور</button>
+      <a id="change-cancel" href="index.html" hidden>رجوع</a>
+    </div>
+  </form>
+</main>
+<script src="app.js"></script>
+<script>
+// Where to go after signing in: only a path on this site (never another site).
+function nextPage() {
+  const n = param("next");
+  return n && n.startsWith("/") && !n.startsWith("//") && !n.includes("\\") ? n : "index.html";
+}
+
+function showError(form, msg) {
+  const p = $(".form-error", form);
+  p.textContent = msg || "";
+  p.hidden = !msg;
+}
+
+// Change step. After signing in with a temporary password the typed password is known, so the
+// "current" box is filled and hidden; otherwise (a link from the header) the user types it.
+function showChange(m, typedPassword) {
+  $("#sign-in").hidden = true;
+  $("#change").hidden = false;
+  $("#change-why").textContent = m.must_change
+    ? `مرحبًا ${m.name}. كلمة المرور الحالية مؤقتة؛ اختر كلمة مرور جديدة لتكمل.`
+    : `${m.name}: بعد الحفظ تُغلق جلساتك على الأجهزة الأخرى.`;
+  $("#current").value = typedPassword || "";
+  $("#current-wrap").hidden = !!typedPassword;
+  $("#change-cancel").hidden = m.must_change;
+  $("#change-cancel").href = nextPage();
+  (typedPassword ? $("#new") : $("#current")).focus();
+}
+
+$("#sign-in").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  showError(form, "");
+  const email = $("#email").value.trim();
+  const password = $("#password").value;
+  if (!email || !password) return showError(form, "اكتب البريد الإلكتروني وكلمة المرور");
+  try {
+    const m = await api("POST", "/api/auth/login", { email, password });
+    if (m.must_change) showChange(m, password);
+    else location.href = nextPage();
+  } catch (err) {
+    showError(form, err.message);
+    $("#password").select();
+  }
+});
+
+$("#change").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  showError(form, "");
+  const current = $("#current").value;
+  const next = $("#new").value;
+  if ([...next].length < 8) return showError(form, "كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل");
+  if (next !== $("#confirm").value) return showError(form, "كلمتا المرور الجديدتان غير متطابقتين");
+  try {
+    await api("POST", "/api/auth/password", { current, new: next });
+    toast("حُفظت كلمة المرور");
+    location.href = nextPage();
+  } catch (err) {
+    showError(form, err.message);
+  }
+});
+
+// Opened with ?change=1 (temporary password, or "تغيير كلمة المرور" in the header): needs a session.
+// Otherwise: an already signed-in user goes straight on.
+api("GET", "/api/me")
+  .then((m) => {
+    if (param("change") || m.must_change) showChange(m, "");
+    else location.href = nextPage();
+  })
+  .catch(() => $("#email").focus());
+</script>
+</body>
+</html>

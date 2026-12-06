@@ -19,7 +19,15 @@ const DEMO: &str = include_str!("../sql/demo.sql");
 /// Tables that are append-only (no UPDATE) on top of the no-DELETE rule that covers every table.
 const APPEND_ONLY: &[&str] = &["memos", "change_log"];
 /// Tables that are not business data and so are not written to change_log.
-const NOT_LOGGED: &[&str] = &["change_log", "write_context"];
+/// sessions: every sign-in is already a row there (who, when); its token hash must not be copied.
+const NOT_LOGGED: &[&str] = &["change_log", "write_context", "sessions"];
+/// Columns that are secret: their changes are logged, but never their values.
+const HIDDEN_COLUMNS: &[(&str, &str)] = &[("user_credentials", "password_hash")];
+/// Columns added to a table after it was first created: (table, column, definition).
+/// `CREATE TABLE IF NOT EXISTS` in schema.sql never changes a table that already exists, so an
+/// older database gets these here, before the schema runs (its indexes may use them). A new
+/// database gets them from schema.sql. The definition must be valid for ALTER TABLE ADD COLUMN.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("users", "email", "TEXT")];
 
 pub fn open(path: &str, demo: bool) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -31,6 +39,7 @@ pub fn open(path: &str, demo: bool) -> rusqlite::Result<Connection> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| text::normalize(&s))),
     )?;
+    add_missing_columns(&conn)?;
     conn.execute_batch(SCHEMA)?;
     install_triggers(&conn)?;
     let empty: i64 = conn.query_row("SELECT count(*) = 0 FROM persons", [], |r| r.get(0))?;
@@ -42,6 +51,25 @@ pub fn open(path: &str, demo: bool) -> rusqlite::Result<Connection> {
         println!("demo data loaded");
     }
     Ok(conn)
+}
+
+fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, column, definition) in ADDED_COLUMNS {
+        let exists: bool =
+            conn.query_row("SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))?;
+        if !exists {
+            continue; // a new database: schema.sql creates the table with the column
+        }
+        let has: bool = conn.query_row(
+            &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// (Re)creates the protection and logging triggers from the live table definitions, so a column
@@ -71,7 +99,10 @@ fn install_triggers(conn: &Connection) -> rusqlite::Result<()> {
         let cols: Vec<String> = conn
             .prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))?
             .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|c| !HIDDEN_COLUMNS.contains(&(t.as_str(), c.as_str())))
+            .collect();
         let obj = |alias: &str| {
             let pairs: Vec<String> = cols.iter().map(|c| format!("'{c}', {alias}.{c}")).collect();
             format!("json_object({})", pairs.join(", "))

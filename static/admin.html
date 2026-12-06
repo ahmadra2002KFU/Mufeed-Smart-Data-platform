@@ -13,7 +13,17 @@
 <body>
 <main>
   <h1>لوحة مدير المنصة</h1>
-  <p class="sub">في النموذج الأولي يستطيع أي مستخدم استخدام هذه اللوحة. الصلاحيات تأتي في الإصدار الأول. التعديل بالنقر مرتين على الخلية، ولا يوجد حذف: الأرشفة أو الإيقاف بدلًا منه.</p>
+  <p class="sub">هذه اللوحة لمدير المنصة فقط. التعديل بالنقر مرتين على الخلية، ولا يوجد حذف: الأرشفة أو الإيقاف بدلًا منه.</p>
+
+  <div class="panel" id="entries-panel">
+    <div class="toolbar">
+      <h2 class="grow" style="margin:0">الإدخالات بانتظار الاعتماد <span id="entries-count" class="muted"></span></h2>
+      <button id="approve-ready" class="primary">اعتماد كل الجاهز الظاهر</button>
+    </div>
+    <p class="muted" style="font-size:13px;margin-top:0">صفوف Excel التي أرسلها الموظفون (FR-06). لا يُنشأ شيء قبل الاعتماد: لا شخص ولا جهة جديدة.
+      صحّح أي خلية بالنقر مرتين (يُعاد التحقق)، ثم «اعتماد» أو «رفض» مع السبب. الاعتماد يتحقق مرة أخرى، والصف المكرر أو الخاطئ لا يُعتمد.</p>
+    <div id="entries"></div>
+  </div>
 
   <div class="panel">
     <h2>طلبات النقل</h2>
@@ -31,30 +41,34 @@
     <div id="entities"></div>
   </div>
 
-  <div class="two">
-    <div class="panel">
-      <h2>المسميات الوظيفية</h2>
-      <p class="muted" style="font-size:13px">قائمة ثابتة لكل الجهات. المسميات الحالية مؤقتة حتى تُسلَّم المسميات النهائية.</p>
-      <div class="form-row" style="margin-bottom:12px">
-        <label>المسمى <input id="t-name"></label>
-        <button id="t-add" class="primary">إضافة مسمى</button>
-      </div>
-      <div id="titles"></div>
+  <div class="panel">
+    <h2>المستخدمون</h2>
+    <p class="muted" style="font-size:13px">البريد الإلكتروني هو اسم الدخول، والجوال اختياري. عند الإضافة أو «كلمة مرور مؤقتة» تظهر كلمة مرور مؤقتة مرة واحدة فقط:
+      سلّمها للمستخدم، وسيُطلب منه تغييرها عند أول دخول. إيقاف الحساب يُخرج صاحبه فورًا. الصلاحيات حسب الدور (القسم 10 في الوثيقة التفصيلية).</p>
+    <div class="form-row" style="margin-bottom:12px">
+      <label>الاسم <input id="u-name"></label>
+      <label>البريد الإلكتروني <input id="u-email" type="email" dir="ltr" placeholder="name@mufeed.com" size="24"></label>
+      <label>الجوال (اختياري) <input id="u-mobile" type="tel" dir="ltr" placeholder="05XXXXXXXX" size="14"></label>
+      <label>الدور <select id="u-role"></select></label>
+      <label>القطاع (اختياري) <select id="u-sector"></select></label>
+      <button id="u-add" class="primary">إضافة مستخدم</button>
     </div>
-    <div class="panel">
-      <h2>المستخدمون (تجريبي)</h2>
-      <p class="muted" style="font-size:13px">لا يوجد تسجيل دخول بعد. المستخدم يُختار من أعلى الصفحة ليظهر اسمه في سجل التغييرات.</p>
-      <div class="form-row" style="margin-bottom:12px">
-        <label>الاسم <input id="u-name"></label>
-        <label>الدور <select id="u-role"></select></label>
-        <button id="u-add" class="primary">إضافة مستخدم</button>
-      </div>
-      <div id="users"></div>
+    <div id="users"></div>
+  </div>
+
+  <div class="panel">
+    <h2>المسميات الوظيفية</h2>
+    <p class="muted" style="font-size:13px">قائمة ثابتة لكل الجهات. المسميات الحالية مؤقتة حتى تُسلَّم المسميات النهائية.</p>
+    <div class="form-row" style="margin-bottom:12px">
+      <label>المسمى <input id="t-name"></label>
+      <button id="t-add" class="primary">إضافة مسمى</button>
     </div>
+    <div id="titles"></div>
   </div>
 
   <div class="panel">
     <h2>القطاعات</h2>
+    <p class="muted" style="font-size:13px">مدير الحساب يُختار من المستخدمين بدور «مدير حساب»، وتظهر له في الصفحة الرئيسية الجهات الناقصة في قطاعاته.</p>
     <div id="sectors"></div>
   </div>
 </main>
@@ -68,6 +82,7 @@ const idMap = (rows, label = (r) => r.name) => Object.fromEntries(rows.map((r) =
 const ENTITY_STATUS = { active: "نشطة", archived: "مؤرشفة" };
 const USER_STATUS = { active: "نشط", disabled: "موقوف" };
 const YES_NO = { 1: "نعم", 0: "لا" };
+const PASSWORD_STATE = { set: "مُعيَّنة", temporary: "مؤقتة (لم تُغيَّر)", none: "لا توجد" };
 
 // One editable sheet per table; each edited cell is saved on its own.
 function makeTable(el, table, title, columns, data) {
@@ -87,6 +102,115 @@ function makeTable(el, table, title, columns, data) {
   });
   tables[table] = t;
 }
+
+// ---- entries waiting for approval (FR-06) -----------------------------------------------
+const CHECK = { ready: ["جاهز", "ok"], duplicate: ["مكرر", "warn"], error: ["خطأ", "bad"] };
+// Lists for the editors, refilled on every refresh.
+const editLists = { sectors: [], entities: [], titles: [] };
+const listEditor = (key) => ({
+  editor: "list",
+  editorParams: () => ({ values: editLists[key], autocomplete: true, freetext: true, allowEmpty: true, listOnEmpty: true }),
+});
+const checkFields = (check) => ({
+  check_status: check?.status ?? "",
+  check_label: CHECK[check?.status]?.[0] ?? "",
+  check_text: (check?.messages || []).join(" · "),
+  duplicate_of: check?.duplicate_of ?? null,
+});
+const entries = sheet("#entries", {
+  title: "الإدخالات بانتظار الاعتماد",
+  index: "id",
+  maxHeight: "460px",
+  placeholder: "لا توجد إدخالات بانتظار الاعتماد.",
+  columns: [
+    { title: "رقم", field: "id", sorter: "number", width: 70 },
+    {
+      title: "التحقق", field: "check_label", minWidth: 95, ...lookupCol(Object.fromEntries(Object.values(CHECK).map(([l]) => [l, l]))),
+      formatter: (cell) => `<span class="badge ${CHECK[cell.getRow().getData().check_status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
+    },
+    {
+      title: "نتيجة التحقق", field: "check_text", minWidth: 260,
+      formatter: (cell) => {
+        const d = cell.getRow().getData();
+        return `<div class="msgs">${esc(d.check_text)}${d.duplicate_of ? ` <a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : ""}</div>`;
+      },
+    },
+    { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 140 },
+    { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 120 },
+    { title: "القطاع", field: "sector", ...listEditor("sectors"), minWidth: 140 },
+    { title: "الجهة", field: "entity", ...listEditor("entities"), minWidth: 160 },
+    { title: "الإدارة", field: "department", editor: "input", minWidth: 110 },
+    { title: "المسمى الوظيفي", field: "title", ...listEditor("titles"), minWidth: 140 },
+    { title: "الجوال", field: "mobile", editor: "input", formatter: ltrCell, minWidth: 115 },
+    { title: "البريد الإلكتروني", field: "email", editor: "input", formatter: ltrCell, minWidth: 160 },
+    { title: "ملاحظة", field: "note", editor: "input", minWidth: 130 },
+    { title: "أرسله", field: "submitted_by", minWidth: 120 },
+    { title: "تاريخ الإرسال", field: "submitted_text", minWidth: 140 },
+    {
+      title: "إجراء", field: "actions", minWidth: 150, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => {
+        const id = cell.getRow().getData().id;
+        return `<button class="primary" data-entry="${id}" data-approve="1">اعتماد</button>
+                <button class="danger" data-entry="${id}" data-approve="0">رفض</button>`;
+      },
+    },
+  ],
+});
+
+async function loadEntries() {
+  const rows = (await api("GET", "/api/entries")).filter((e) => e.status === "pending");
+  await entries.replaceData(rows.map((e) => ({ ...e, ...checkFields(e.check), submitted_text: fmtDate(e.submitted_at), actions: "" })));
+  $("#entries-count").textContent = rows.length ? `(${rows.length})` : "";
+}
+
+let restoringEntry = false;
+entries.on("cellEdited", async (cell) => {
+  if (restoringEntry) return;
+  const row = cell.getRow();
+  try {
+    const out = await api("PATCH", `/api/entries/${row.getData().id}`, { field: cell.getField(), value: cell.getValue() ?? "" });
+    await row.update(checkFields(out.check));
+    row.reformat();
+    toast("حُفظ التصحيح وأُعيد التحقق");
+  } catch (e) {
+    restoringEntry = true; cell.restoreOldValue(); restoringEntry = false;
+    toast(e.message, true);
+  }
+});
+
+async function decideEntry(id, approve, note = "") {
+  return api("POST", `/api/entries/${id}/decide`, { approve, note });
+}
+
+$("#entries").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-entry]");
+  if (!b) return;
+  const approve = b.dataset.approve === "1";
+  let note = "";
+  if (!approve) {
+    note = prompt("سبب الرفض (يظهر للموظف في «الإدخالات المرسلة»)", "");
+    if (note === null) return;
+  }
+  try {
+    const out = await decideEntry(b.dataset.entry, approve, note);
+    toast(approve ? `اعتُمد: أصبح الشخص رقم ${out.person_id} في الدليل` : "رُفض الإدخال");
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+// Approves, one by one, every row shown now (after filters) whose check is "ready".
+$("#approve-ready").onclick = async () => {
+  const ready = entries.getData("active").filter((r) => r.check_status === "ready");
+  if (!ready.length) { toast("لا توجد صفوف جاهزة ظاهرة", true); return; }
+  if (!confirm(`اعتماد ${ready.length} إدخال جاهز؟`)) return;
+  let done = 0;
+  const failed = [];
+  for (const r of ready) {
+    try { await decideEntry(r.id, true); done++; } catch (err) { failed.push(`رقم ${r.id}: ${err.message}`); }
+  }
+  toast(`اعتُمد ${done}${failed.length ? `، ولم يُعتمد ${failed.length}: ${failed.join(" · ")}` : ""}`, failed.length > 0);
+  await refresh();
+};
 
 // ---- transfer requests ------------------------------------------------------------------
 const transferStatus = { pending: LABELS.status.pending, approved: LABELS.status.approved, rejected: LABELS.status.rejected };
@@ -146,12 +270,35 @@ $("#transfers").addEventListener("click", async (e) => {
 });
 
 // ---- reference tables -------------------------------------------------------------------
+// Lookup lists shared with the sheets. They are refilled in place on every refresh, so a sheet
+// built earlier shows a user or sector added since (e.g. a new account manager in the list).
+const sectors = {};
+const sectorsOrNone = {};
+const users = {};
+const managers = {};
+function refill(map, entries) {
+  for (const k of Object.keys(map)) delete map[k];
+  return Object.assign(map, entries);
+}
+
 async function refresh() {
   meta = await loadMeta(true);
-  const sectors = idMap(meta.sectors);
-  const users = { "": "—", ...idMap(meta.users) };
-  $("#e-sector").innerHTML = meta.sectors.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  refill(sectors, idMap(meta.sectors));
+  refill(sectorsOrNone, { "": "—", ...idMap(meta.sectors) });
+  refill(users, { "": "—", ...idMap(meta.users) });
+  // Only active users with the account manager role can be put in charge of a sector.
+  refill(managers, { "": "—", ...idMap(meta.users.filter((u) => u.role === "account_manager" && u.status === "active")) });
+  editLists.sectors = meta.sectors.map((s) => s.name);
+  editLists.entities = meta.entities.filter((e) => e.status === "active").map((e) => e.name);
+  editLists.titles = meta.titles.filter((t) => t.active).map((t) => t.name);
+  const sectorOptions = meta.sectors.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  $("#e-sector").innerHTML = sectorOptions;
+  const role = $("#u-role").value;
   $("#u-role").innerHTML = Object.entries(LABELS.roles).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+  $("#u-role").value = role || "user";
+  const sector = $("#u-sector").value;
+  $("#u-sector").innerHTML = `<option value="">—</option>${sectorOptions}`;
+  $("#u-sector").value = sector;
 
   makeTable("#entities", "entities", "الجهات", [
     { title: "الجهة", field: "name", editor: "input", minWidth: 200 },
@@ -167,31 +314,73 @@ async function refresh() {
     { title: "مفعّل", field: "active", ...lookupCol(YES_NO), editor: "tickCross", formatter: "tickCross", minWidth: 80 },
   ], meta.titles);
 
+  const shownMobile = (cell) => fmtMobile(cell.getValue());
   makeTable("#users", "users", "المستخدمون", [
     { title: "الاسم", field: "name", editor: "input", minWidth: 150 },
-    { title: "الدور", field: "role", ...lookupCol(LABELS.roles, true), minWidth: 120 },
+    { title: "البريد الإلكتروني (اسم الدخول)", field: "email", editor: "input", formatter: ltrCell, minWidth: 210 },
+    {
+      title: "الجوال", field: "mobile", editor: "input", minWidth: 130,
+      formatter: (cell) => `<span class="ltr">${esc(shownMobile(cell))}</span>`,
+      accessorDownload: (v) => fmtMobile(v), accessorClipboard: (v) => fmtMobile(v),
+      headerFilterFunc: (typed, v) => textFilter(typed, `${v ?? ""} ${fmtMobile(v)}`),
+    },
+    { title: "الدور", field: "role", ...lookupCol(LABELS.roles, true), minWidth: 130 },
+    { title: "القطاع", field: "sector_id", ...lookupCol(sectorsOrNone, true), minWidth: 170 },
     { title: "الحالة", field: "status", ...lookupCol(USER_STATUS, true), minWidth: 100 },
+    { title: "كلمة المرور", field: "password_state", ...lookupCol(PASSWORD_STATE), minWidth: 130 },
+    { title: "آخر دخول", field: "last_sign_in", formatter: (cell) => esc(fmtDate(cell.getValue())), accessorDownload: (v) => fmtDate(v), minWidth: 140 },
+    {
+      title: "إجراء", field: "id", minWidth: 150, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => `<button data-reset="${cell.getValue()}">كلمة مرور مؤقتة</button>`,
+    },
   ], meta.users);
 
   makeTable("#sectors", "sectors", "القطاعات", [
     { title: "الترتيب", field: "sort_order", editor: "number", sorter: "number", minWidth: 90 },
     { title: "القطاع", field: "name", editor: "input", minWidth: 280 },
-    { title: "مدير الحساب", field: "account_manager_id", ...lookupCol(users, true), minWidth: 180 },
+    {
+      title: "مدير الحساب", field: "account_manager_id", ...lookupCol(users), minWidth: 180,
+      editor: "list", editorParams: { values: managers },
+    },
   ], meta.sectors);
 
   await loadTransfers();
+  await loadEntries();
 }
 
 async function create(table, body, done) {
-  try { await api("POST", `/api/admin/${table}`, body); done(); toast("أُضيف"); await refresh(); }
+  try { const out = await api("POST", `/api/admin/${table}`, body); done(out); toast("أُضيف"); await refresh(); }
   catch (e) { toast(e.message, true); }
 }
 $("#e-add").onclick = () => create("entities", { sector_id: $("#e-sector").value, name: $("#e-name").value, aliases: $("#e-aliases").value },
   () => { $("#e-name").value = ""; $("#e-aliases").value = ""; });
 $("#t-add").onclick = () => create("job_titles", { name: $("#t-name").value }, () => { $("#t-name").value = ""; });
-$("#u-add").onclick = () => create("users", { name: $("#u-name").value, role: $("#u-role").value }, () => { $("#u-name").value = ""; });
+$("#u-add").onclick = () => {
+  const name = $("#u-name").value.trim();
+  const email = $("#u-email").value.trim();
+  create("users", { name, email, mobile: $("#u-mobile").value, role: $("#u-role").value, sector_id: $("#u-sector").value }, (out) => {
+    $("#u-name").value = ""; $("#u-email").value = ""; $("#u-mobile").value = "";
+    showSecret("كلمة المرور المؤقتة", `للمستخدم «${name}» (يدخل بالبريد ${email}). سلّمها له؛ لن تظهر مرة أخرى، وسيُطلب منه تغييرها عند أول دخول.`, out.temp_password);
+  });
+};
 
-transfers.on("tableBuilt", () => refresh().catch((e) => toast(e.message, true)));
+// A new temporary password for a user: their open sessions end, and they must set a new one.
+$("#users").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-reset]");
+  if (!b) return;
+  const u = meta.users.find((x) => String(x.id) === b.dataset.reset);
+  if (!confirm(`إعطاء «${u?.name ?? ""}» كلمة مرور مؤقتة جديدة؟ ستتوقف كلمة مروره الحالية ويخرج من كل الأجهزة.`)) return;
+  try {
+    const out = await api("POST", `/api/users/${b.dataset.reset}/password`);
+    showSecret("كلمة المرور المؤقتة", `للمستخدم «${u?.name ?? ""}». سلّمها له؛ لن تظهر مرة أخرى.`, out.temp_password);
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+});
+
+Promise.all([transfers, entries].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
+  .then(refresh)
+  .then(() => { if (location.hash === "#entries") $("#entries-panel").scrollIntoView(); })
+  .catch((e) => toast(e.message, true));
 </script>
 </body>
 </html>

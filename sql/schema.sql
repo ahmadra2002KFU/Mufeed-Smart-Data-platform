@@ -21,12 +21,41 @@ CREATE TABLE IF NOT EXISTS users (
     id         INTEGER PRIMARY KEY,
     name       TEXT NOT NULL,
     mobile     TEXT,
+    email      TEXT,  -- the sign-in name (lower case, see text::email); added to older databases by src/db.rs
     role       TEXT NOT NULL DEFAULT 'user'
                CHECK (role IN ('user', 'account_manager', 'crm', 'executive', 'admin')),
     sector_id  INTEGER REFERENCES sectors(id),
     status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- The email is the sign-in name, so no two users share one. The mobile is optional (WhatsApp will
+-- need it later) and also unique.
+CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) WHERE email IS NOT NULL AND email <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS users_mobile ON users(mobile) WHERE mobile IS NOT NULL AND mobile <> '';
+
+-- Each user's password as an Argon2id PHC string. Kept apart from users; change_log records
+-- every change of this table without the password_hash column (see HIDDEN_COLUMNS in src/db.rs).
+-- must_change = 1 for a temporary password: the user must set a new one before anything else.
+CREATE TABLE IF NOT EXISTS user_credentials (
+    id            INTEGER PRIMARY KEY,
+    user_id       INTEGER NOT NULL UNIQUE REFERENCES users(id),
+    password_hash TEXT NOT NULL,
+    must_change   INTEGER NOT NULL DEFAULT 1 CHECK (must_change IN (0, 1)),
+    changed_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    changed_by    INTEGER REFERENCES users(id)
+);
+
+-- Signed-in sessions. Only the SHA-256 of the cookie token is stored. A session that ends
+-- (sign-out, password reset, account disabled) is marked with ended_at, never deleted.
+CREATE TABLE IF NOT EXISTS sessions (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL,
+    ended_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS sectors (
     id                 INTEGER PRIMARY KEY,
@@ -56,7 +85,8 @@ CREATE TABLE IF NOT EXISTS job_titles (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS job_titles_one_other ON job_titles(is_other) WHERE is_other = 1;
 
--- One permanent record per person. 'pending' is reserved for the Release 1 approval flow.
+-- One permanent record per person. 'pending' is not used: entries that wait for approval are kept
+-- in the entries table and become a person only when approved.
 CREATE TABLE IF NOT EXISTS persons (
     id         INTEGER PRIMARY KEY,
     name_ar    TEXT NOT NULL DEFAULT '',
@@ -127,7 +157,8 @@ CREATE TABLE IF NOT EXISTS transfer_requests (
 CREATE INDEX IF NOT EXISTS transfer_requests_person ON transfer_requests(person_id);
 
 -- Business-development consultants (legally conditional module: test data only for now).
--- Names must never be sent to users who are not authorised; the API only returns counts.
+-- Only consultants with a contract are recorded (business rule 5). Names are sent only to the
+-- roles that may see them (crm, executive, admin); everyone else gets the count.
 CREATE TABLE IF NOT EXISTS consultants (
     id           INTEGER PRIMARY KEY,
     name         TEXT NOT NULL,
@@ -145,13 +176,42 @@ CREATE TABLE IF NOT EXISTS consultant_links (
     unlinked_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS consultant_links_person ON consultant_links(person_id);
+-- A link is ended (unlinked_at), never deleted; one open link per consultant and person.
+CREATE UNIQUE INDEX IF NOT EXISTS consultant_links_open ON consultant_links(consultant_id, person_id) WHERE unlinked_at IS NULL;
+
+-- Entries that wait for the platform admin (FR-06): rows from an Excel file (or pasted from
+-- Excel) entered by someone who is not the platform admin. The row is kept as typed. Nothing
+-- else is created until approval, which creates the person (and a new entity if needed) and
+-- sets person_id. A rejected entry stays here with the reason.
+CREATE TABLE IF NOT EXISTS entries (
+    id            INTEGER PRIMARY KEY,
+    source        TEXT NOT NULL CHECK (source IN ('excel', 'whatsapp')),
+    line          INTEGER,  -- row number in the uploaded file, when known
+    name_ar       TEXT NOT NULL DEFAULT '',
+    name_en       TEXT NOT NULL DEFAULT '',
+    sector        TEXT NOT NULL DEFAULT '',
+    entity        TEXT NOT NULL DEFAULT '',
+    department    TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL DEFAULT '',
+    mobile        TEXT NOT NULL DEFAULT '',
+    email         TEXT NOT NULL DEFAULT '',
+    note          TEXT NOT NULL DEFAULT '',
+    submitted_by  INTEGER REFERENCES users(id),
+    submitted_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    decided_by    INTEGER REFERENCES users(id),
+    decided_at    TEXT,
+    decision_note TEXT NOT NULL DEFAULT '',
+    person_id     INTEGER REFERENCES persons(id)
+);
+CREATE INDEX IF NOT EXISTS entries_status ON entries(status);
 
 -- Permanent change log: who, when, which row, before and after. Append-only.
 CREATE TABLE IF NOT EXISTS change_log (
     id         INTEGER PRIMARY KEY,
     at         TEXT NOT NULL DEFAULT (datetime('now')),
     actor_id   INTEGER,
-    source     TEXT NOT NULL,  -- grid | excel | manual | admin | transfer | external
+    source     TEXT NOT NULL,  -- grid | excel | approval | manual | admin | transfer | consultants | account | setup | seed | external
     table_name TEXT NOT NULL,
     row_id     INTEGER NOT NULL,
     action     TEXT NOT NULL CHECK (action IN ('insert', 'update')),

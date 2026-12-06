@@ -24,6 +24,12 @@
     <div id="results"></div>
   </div>
 
+  <div id="mine-wrap" class="panel" hidden>
+    <h2>الجهات الناقصة في قطاعاتك</h2>
+    <p class="muted" style="margin:0 0 6px;font-size:13px">أنت مدير الحساب لهذه القطاعات. الجهة الناقصة: فيها مسمى ثابت أو أكثر لا يشغله أحد.</p>
+    <div id="mine"></div>
+  </div>
+
   <div class="panel">
     <div class="toolbar"><h2 class="grow" style="margin:0">القطاعات</h2><span id="pending"></span></div>
     <div id="sectors"></div>
@@ -62,11 +68,30 @@ const results = sheet("#results", {
   ],
 });
 
+// Account manager: incomplete entities of their sectors (empty and hidden for everybody else).
+const mine = sheet("#mine", {
+  title: "الجهات الناقصة في قطاعاتك",
+  index: "id",
+  columns: [
+    { title: "القطاع", field: "sector", formatter: linkCell((r) => `sector.html?id=${r.sector_id}`), minWidth: 200 },
+    { title: "الجهة", field: "name", formatter: linkCell((r) => `entity.html?id=${r.id}`), minWidth: 200 },
+    { title: "الأشخاص", field: "persons", sorter: "number", minWidth: 100 },
+    { title: "المسميات الشاغرة", field: "vacant_titles", minWidth: 260 },
+  ],
+});
+
 async function loadHome() {
   const home = await api("GET", "/api/home");
   await sectors.replaceData(home.sectors.map((s) => ({ ...s, account_manager_text: s.account_manager || "لم يُحدَّد" })));
-  $("#pending").innerHTML = home.pending_transfers
-    ? `<a class="badge warn" href="admin.html">${home.pending_transfers} طلب نقل بانتظار الاعتماد</a>` : "";
+  if (home.my_incomplete.length) {
+    $("#mine-wrap").hidden = false;
+    mine.redraw(true);
+    await mine.replaceData(home.my_incomplete);
+  }
+  $("#pending").innerHTML = [
+    home.pending_entries ? `<a class="badge warn" href="admin.html#entries">${home.pending_entries} إدخال Excel بانتظار الاعتماد</a>` : "",
+    home.pending_transfers ? `<a class="badge warn" href="admin.html">${home.pending_transfers} طلب نقل بانتظار الاعتماد</a>` : "",
+  ].join(" ");
 }
 
 let timer;
@@ -86,7 +111,9 @@ async function runSearch() {
 
 $("#q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(runSearch, 250); });
 $("#q").value = param("q") || "";
-sectors.on("tableBuilt", () => loadHome().catch((e) => toast(e.message, true)));
+Promise.all([sectors, mine].map((t) => new Promise((ok) => t.on("tableBuilt", ok))))
+  .then(loadHome)
+  .catch((e) => toast(e.message, true));
 results.on("tableBuilt", () => { if ($("#q").value) runSearch(); });
 </script>
 </body>

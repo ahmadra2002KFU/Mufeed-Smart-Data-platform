@@ -15,6 +15,7 @@
   <div class="tabs">
     <button data-tab="entry" class="active">إدخال جديد ورفع Excel</button>
     <button data-tab="existing">البيانات الحالية <span id="existing-count" class="muted"></span></button>
+    <button data-tab="sent">الإدخالات المرسلة للاعتماد <span id="sent-count" class="muted"></span></button>
   </div>
 
   <!-- New rows: typed, pasted or uploaded. Nothing reaches the database until "حفظ". -->
@@ -43,7 +44,8 @@
     <div id="upload-info" class="panel" hidden></div>
     <div id="staging"></div>
     <p class="muted" style="font-size:13px">
-      الصفوف الجاهزة تُحفظ مباشرة دون اعتماد. الجهة غير الموجودة تُضاف إذا كُتب قطاعها. المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
+      الصفوف المكتوبة يدويًا تُحفظ مباشرة. صفوف ملف Excel أو الملصوقة من Excel تُرسل لاعتماد مدير المنصة، ولا تظهر في الدليل حتى تُعتمد
+      (تابعها في «الإدخالات المرسلة للاعتماد»). الجهة غير الموجودة تُضاف إذا كُتب قطاعها. المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
       التكرار يُكشف بالجوال أو البريد، والصف المكرر لا يُحفظ. القائمة محفوظة في هذا المتصفح حتى تحفظها أو تفرغها.
       «تنزيل Excel» فوق الجدول ينزّل الصفوف المعروضة مع نتيجة التحقق، لمراجعة غير المحفوظ منها.
     </p>
@@ -58,6 +60,16 @@
       <span class="muted" style="font-size:13px">الخلايا الرمادية (القطاع، الجهة، الإدارة، المسمى) تتغير بطلب نقل من صفحة الشخص.</span>
     </div>
     <div id="existing"></div>
+  </section>
+
+  <!-- Excel rows sent for approval (FR-06): everyone sees them and their result. -->
+  <section id="tab-sent" hidden>
+    <div class="toolbar">
+      <button id="reload-sent">تحديث</button>
+      <span class="grow"></span>
+      <span class="muted" style="font-size:13px">يعتمدها مدير المنصة أو يرفضها مع السبب. المرفوض لا يُنشئ شيئًا؛ صحّحه وأرسله من جديد.</span>
+    </div>
+    <div id="sent"></div>
   </section>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
@@ -83,6 +95,9 @@ async function loadLists() {
 }
 
 const pick = (r) => Object.fromEntries(["key", "line", ...FIELDS].map((f) => [f, r[f] ?? (f === "line" ? null : "")]));
+// Rows from a file (they have a line number) or pasted from Excel are Excel entries (FR-06,
+// assumption 15); rows typed in the grid are manual entries (decision #2).
+const isExcel = (r) => !!r.line || r.origin === "excel";
 const statusFields = (c) => ({
   status: c.status, status_label: STATUS[c.status]?.[0] ?? c.status,
   messages_text: (c.messages || []).join(" · "), duplicate_of: c.duplicate_of ?? null,
@@ -182,20 +197,28 @@ $("#save").onclick = async () => {
     const ready = staging.getData().filter((r) => r.status === "ready");
     if (ready.length === 0) { toast("لا توجد صفوف جاهزة للحفظ", true); return; }
     let saved = 0;
-    // Rows from a file are logged with source "excel", typed or pasted rows with "grid".
-    for (const [source, rows] of [["excel", ready.filter((r) => r.line)], ["grid", ready.filter((r) => !r.line)]]) {
+    let sent = 0;
+    // Excel rows go to the platform admin's review (the server saves them at once only when the
+    // platform admin sends them); typed rows are saved at once.
+    for (const [source, rows] of [["excel", ready.filter(isExcel)], ["grid", ready.filter((r) => !isExcel(r))]]) {
       if (rows.length === 0) continue;
       const result = await api("POST", "/api/rows/commit", { rows: rows.map(pick), source });
       for (const r of result) {
         if (r.status === "saved") { await staging.deleteRow(r.key); saved++; }
+        else if (r.status === "submitted") { await staging.deleteRow(r.key); sent++; }
         else await staging.updateRow(r.key, statusFields(r));
       }
     }
     persist();
     const left = staging.getData().length;
-    toast(`حُفظ ${saved} صف${left ? `، وبقي ${left} في القائمة` : ""}`);
+    const parts = [];
+    if (saved) parts.push(`حُفظ ${saved} صف`);
+    if (sent) parts.push(`أُرسل ${sent} صف لاعتماد مدير المنصة`);
+    if (left) parts.push(`بقي ${left} في القائمة`);
+    toast(parts.join("، "));
     await loadLists();
     loadExisting();
+    loadSent();
   } catch (e) { toast(e.message, true); }
 };
 
@@ -240,7 +263,7 @@ $("#paste-add").onclick = async () => {
   const byTitle = cells[0].map((h) => titles.find((t) => t.title === h.trim())?.field ?? null);
   const [order, body] = byTitle.filter(Boolean).length >= 2 ? [byTitle, cells.slice(1)] : [FIELDS, cells];
   const rows = body.map((c) => {
-    const r = { key: newKey(), ...unchecked() };
+    const r = { key: newKey(), origin: "excel", ...unchecked() };
     order.forEach((f, i) => { if (f && c[i] !== undefined) r[f] = c[i].trim(); });
     return r;
   });
@@ -305,22 +328,78 @@ async function loadExisting() {
 }
 $("#reload").onclick = loadExisting;
 
+// ---- sent entries (FR-06) ---------------------------------------------------------------
+const ENTRY_STATUS = { pending: ["بانتظار الاعتماد", "warn"], approved: ["معتمد", "ok"], rejected: ["مرفوض", "bad"] };
+const CHECK = { ready: "جاهز", duplicate: "مكرر", error: "خطأ" };
+const sentSheet = sheet("#sent", {
+  title: "الإدخالات المرسلة للاعتماد",
+  index: "id",
+  height: "62vh",
+  placeholder: "لم يُرسل شيء للاعتماد بعد.",
+  columns: [
+    { title: "رقم", field: "id", sorter: "number", width: 70 },
+    {
+      title: "الحالة", field: "status_label", minWidth: 130,
+      headerFilter: "list", headerFilterParams: { values: Object.values(ENTRY_STATUS).map(([l]) => l), clearable: true }, headerFilterFunc: "=",
+      formatter: (cell) => `<span class="badge ${ENTRY_STATUS[cell.getRow().getData().status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
+    },
+    { title: "النتيجة", field: "result_text", minWidth: 240, formatter: (cell) => {
+      const d = cell.getRow().getData();
+      return `<div class="msgs">${esc(d.result_text)}${d.person_id ? ` <a href="person.html?id=${d.person_id}">فتح السجل</a>` : ""}</div>`;
+    } },
+    { title: "الاسم بالعربية", field: "name_ar", minWidth: 140 },
+    { title: "الاسم بالإنجليزية", field: "name_en", minWidth: 120 },
+    { title: "القطاع", field: "sector", minWidth: 130 },
+    { title: "الجهة", field: "entity", minWidth: 150 },
+    { title: "الإدارة", field: "department", minWidth: 110 },
+    { title: "المسمى الوظيفي", field: "title", minWidth: 130 },
+    { title: "الجوال", field: "mobile", formatter: ltrCell, minWidth: 115 },
+    { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 160 },
+    { title: "أرسله", field: "submitted_by", minWidth: 120 },
+    { title: "تاريخ الإرسال", field: "submitted_text", minWidth: 140 },
+    { title: "قرّره", field: "decided_by", minWidth: 110 },
+    { title: "تاريخ القرار", field: "decided_text", minWidth: 140 },
+  ],
+});
+
+async function loadSent() {
+  try {
+    const rows = await api("GET", "/api/entries");
+    await sentSheet.replaceData(rows.map((e) => ({
+      ...e,
+      status_label: ENTRY_STATUS[e.status]?.[0] ?? e.status,
+      // Waiting: what the check says now. Rejected: the reason. Approved: the new record.
+      result_text: e.status === "pending"
+        ? [CHECK[e.check?.status] ?? "", ...(e.check?.messages || [])].filter(Boolean).join(" · ")
+        : e.status === "rejected" ? `سبب الرفض: ${e.decision_note || "لم يُذكر"}` : `أصبح الشخص رقم ${e.person_id}`,
+      submitted_text: fmtDate(e.submitted_at),
+      decided_text: fmtDate(e.decided_at),
+    })));
+    const waiting = rows.filter((e) => e.status === "pending").length;
+    $("#sent-count").textContent = waiting ? `(${waiting} بانتظار)` : "";
+  } catch (e) { toast(e.message, true); }
+}
+$("#reload-sent").onclick = loadSent;
+
 // ---- tabs -------------------------------------------------------------------------------
+const TABS = { entry: () => staging, existing: () => existing, sent: () => sentSheet };
 function showTab(name) {
   for (const b of document.querySelectorAll(".tabs button")) b.classList.toggle("active", b.dataset.tab === name);
-  $("#tab-entry").hidden = name !== "entry";
-  $("#tab-existing").hidden = name !== "existing";
-  (name === "entry" ? staging : existing).redraw(true);
-  history.replaceState(null, "", name === "existing" ? "#existing" : location.pathname);
+  for (const t of Object.keys(TABS)) $(`#tab-${t}`).hidden = t !== name;
+  TABS[name]().redraw(true);
+  history.replaceState(null, "", name === "entry" ? location.pathname : `#${name}`);
 }
 for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => showTab(b.dataset.tab);
 
-staging.on("tableBuilt", () => {
-  renderCounts();
-  if (location.hash === "#existing") showTab("existing");
-});
+staging.on("tableBuilt", renderCounts);
 loadLists().catch((e) => toast(e.message, true));
 existing.on("tableBuilt", loadExisting);
+sentSheet.on("tableBuilt", loadSent);
+// The tab named in the address opens once every sheet is built (a sheet cannot redraw before).
+Promise.all([staging, existing, sentSheet].map((t) => new Promise((ok) => t.on("tableBuilt", ok)))).then(() => {
+  const tab = location.hash.slice(1);
+  if (TABS[tab] && tab !== "entry") showTab(tab);
+});
 </script>
 </body>
 </html>
