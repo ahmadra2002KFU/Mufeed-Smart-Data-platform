@@ -502,8 +502,11 @@ fn an_older_database_gets_the_new_entries_definition_with_its_rows() {
         ))
         .unwrap();
         assert!(c.execute("INSERT INTO entries (source, status) VALUES ('whatsapp', 'draft')", []).is_err());
+        assert_eq!(db::outdated_tables(&c).unwrap(), vec!["entries"]);
     }
     let c = db::open(&p, true).unwrap();
+    // Brought up to date once: nothing is rebuilt at the next start (as on MFD, 2026-12-09).
+    assert!(db::outdated_tables(&c).unwrap().is_empty());
     assert!(one_sql(&c, "SELECT sql FROM sqlite_master WHERE name = 'entries'").contains("'draft'"));
     assert_eq!(one_sql(&c, "SELECT name_ar FROM entries WHERE source = 'excel'"), "صف قديم");
     c.execute("INSERT INTO entries (source, status, submitted_by) VALUES ('whatsapp', 'draft', 2)", []).unwrap();
@@ -517,6 +520,7 @@ fn an_older_database_gets_the_new_entries_definition_with_its_rows() {
     drop(c);
     let c = db::open(&p, true).unwrap();
     assert_eq!(one_sql(&c, "SELECT sql FROM sqlite_master WHERE name = 'entries'"), before);
+    assert!(db::outdated_tables(&c).unwrap().is_empty());
     drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{p}{suffix}"));

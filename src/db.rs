@@ -78,19 +78,36 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The `CREATE TABLE IF NOT EXISTS {table} (...)` statement of schema.sql (it ends with a line
-/// that is only ");").
+/// The `CREATE TABLE IF NOT EXISTS {table} (...)` statement of schema.sql, without its final ";"
+/// (it ends with a line that is only ");").
 fn schema_statement(table: &str) -> Option<&'static str> {
     let start = SCHEMA.find(&format!("CREATE TABLE IF NOT EXISTS {table} ("))?;
-    let len = SCHEMA[start..].find("\n);")? + 3;
+    let len = SCHEMA[start..].find("\n);")? + 2;
     Some(&SCHEMA[start..start + len])
 }
 
-/// A table definition without comments, quotes, "IF NOT EXISTS" and spacing, to compare the one
-/// stored in a database with the one in schema.sql.
+/// A table definition without comments, quotes, "IF NOT EXISTS", a final ";" and spacing, to
+/// compare the one stored in a database (SQLite keeps it without the ";") with schema.sql.
 fn definition_shape(sql: &str) -> String {
     let no_comments: String = sql.lines().map(|l| l.split("--").next().unwrap_or("")).collect::<Vec<_>>().join(" ");
-    no_comments.replace("IF NOT EXISTS", " ").replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ")
+    let shape = no_comments.replace("IF NOT EXISTS", " ").replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ");
+    shape.trim_end_matches(';').trim_end().to_string()
+}
+
+/// The tables of REBUILT_TABLES whose stored definition differs from schema.sql (none in a new
+/// database, where schema.sql creates them).
+pub(crate) fn outdated_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for table in REBUILT_TABLES {
+        let Some(wanted) = schema_statement(table) else { continue };
+        let stored: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
+            .optional()?;
+        if stored.is_some_and(|s| definition_shape(&s) != definition_shape(wanted)) {
+            out.push(*table);
+        }
+    }
+    Ok(out)
 }
 
 fn column_names(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
@@ -103,15 +120,8 @@ fn column_names(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>>
 /// foreign keys. The old table's triggers go with it; install_triggers makes them again, and
 /// schema.sql makes the indexes. The copy is not written to change_log: no data changes.
 fn rebuild_changed_tables(conn: &Connection) -> rusqlite::Result<()> {
-    for table in REBUILT_TABLES {
+    for table in outdated_tables(conn)? {
         let Some(wanted) = schema_statement(table) else { continue };
-        let stored: Option<String> = conn
-            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
-            .optional()?;
-        let Some(stored) = stored else { continue }; // a new database: schema.sql creates it
-        if definition_shape(&stored) == definition_shape(wanted) {
-            continue;
-        }
         let temp = format!("{table}_rebuilt");
         let create = wanted.replacen(&format!("CREATE TABLE IF NOT EXISTS {table} ("), &format!("CREATE TABLE {temp} ("), 1);
         conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
