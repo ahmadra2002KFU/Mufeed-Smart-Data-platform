@@ -99,6 +99,7 @@ const LABELS = {
   sources: {
     grid: "الجدول", excel: "ملف Excel", approval: "اعتماد إدخال", manual: "يدوي", admin: "لوحة الإدارة", transfer: "اعتماد نقل",
     consultants: "المستشارون", seed: "بيانات تجريبية", account: "حساب المستخدم", setup: "إعداد الخادم", external: "خارج النظام",
+    whatsapp: "واتساب",
   },
   tables: {
     persons: "بيانات الشخص", positions: "المنصب", contacts: "وسيلة تواصل", memos: "مذكرة", transfer_requests: "طلب نقل",
@@ -113,6 +114,7 @@ const LABELS = {
   },
   status: {
     active: "نشط", archived: "مؤرشف", pending: "بانتظار الاعتماد", approved: "معتمد", rejected: "مرفوض",
+    draft: "بانتظار تأكيد المُرسل", cancelled: "ملغى",
     inactive: "غير نشط (انتهى العقد)", disabled: "موقوف",
   },
   kinds: { mobile: "جوال", email: "بريد" },

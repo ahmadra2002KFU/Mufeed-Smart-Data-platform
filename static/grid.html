@@ -62,12 +62,15 @@
     <div id="existing"></div>
   </section>
 
-  <!-- Excel rows sent for approval (FR-06): everyone sees them and their result. -->
+  <!-- Excel rows sent for approval (FR-06): everyone sees them and their result. Business cards
+       sent over WhatsApp (FR-05) appear here first as drafts, for their sender only: the sender
+       corrects the cells, then sends or cancels the card. -->
   <section id="tab-sent" hidden>
     <div class="toolbar">
       <button id="reload-sent">تحديث</button>
       <span class="grow"></span>
-      <span class="muted" style="font-size:13px">يعتمدها مدير المنصة أو يرفضها مع السبب. المرفوض لا يُنشئ شيئًا؛ صحّحه وأرسله من جديد.</span>
+      <span class="muted" style="font-size:13px">يعتمدها مدير المنصة أو يرفضها مع السبب. المرفوض لا يُنشئ شيئًا؛ صحّحه وأرسله من جديد.
+        بطاقات الواتساب تظهر هنا «بانتظار تأكيدك»: صحّح خلاياها بالنقر المزدوج ثم أرسلها للاعتماد أو ألغها.</span>
     </div>
     <div id="sent"></div>
   </section>
@@ -329,8 +332,15 @@ async function loadExisting() {
 $("#reload").onclick = loadExisting;
 
 // ---- sent entries (FR-06) ---------------------------------------------------------------
-const ENTRY_STATUS = { pending: ["بانتظار الاعتماد", "warn"], approved: ["معتمد", "ok"], rejected: ["مرفوض", "bad"] };
+const ENTRY_STATUS = {
+  draft: ["بانتظار تأكيدك", "info"], pending: ["بانتظار الاعتماد", "warn"], approved: ["معتمد", "ok"],
+  rejected: ["مرفوض", "bad"], cancelled: ["ملغى", ""],
+};
 const CHECK = { ready: "جاهز", duplicate: "مكرر", error: "خطأ" };
+// A WhatsApp draft is corrected by its sender only (the server checks it too).
+const ownDraft = (d) => d.status === "draft" && d.submitted_by_id === ME?.id;
+const draftCell = (extra = {}) => ({ editor: "input", editable: (cell) => ownDraft(cell.getRow().getData()), ...extra });
+const draftList = (key) => ({ ...listEditor(key, true), editable: (cell) => ownDraft(cell.getRow().getData()) });
 const sentSheet = sheet("#sent", {
   title: "الإدخالات المرسلة للاعتماد",
   index: "id",
@@ -347,14 +357,27 @@ const sentSheet = sheet("#sent", {
       const d = cell.getRow().getData();
       return `<div class="msgs">${esc(d.result_text)}${d.person_id ? ` <a href="person.html?id=${d.person_id}">فتح السجل</a>` : ""}</div>`;
     } },
-    { title: "الاسم بالعربية", field: "name_ar", minWidth: 140 },
-    { title: "الاسم بالإنجليزية", field: "name_en", minWidth: 120 },
-    { title: "القطاع", field: "sector", minWidth: 130 },
-    { title: "الجهة", field: "entity", minWidth: 150 },
-    { title: "الإدارة", field: "department", minWidth: 110 },
-    { title: "المسمى الوظيفي", field: "title", minWidth: 130 },
-    { title: "الجوال", field: "mobile", formatter: ltrCell, minWidth: 115 },
-    { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 160 },
+    {
+      title: "إجراء", field: "actions", minWidth: 150, headerSort: false, headerFilter: false, download: false, clipboard: false,
+      formatter: (cell) => {
+        const d = cell.getRow().getData();
+        const buttons = ownDraft(d)
+          ? `<button class="primary" data-draft="${d.id}" data-send="1">إرسال للاعتماد</button>
+             <button class="danger" data-draft="${d.id}" data-send="0">إلغاء</button>` : "";
+        const photo = d.has_photo ? ` <a href="/api/entries/${d.id}/photo" target="_blank" rel="noopener">صورة البطاقة</a>` : "";
+        return buttons + photo;
+      },
+    },
+    { title: "المصدر", field: "source_label", minWidth: 90 },
+    { title: "الاسم بالعربية", field: "name_ar", ...draftCell(), minWidth: 140 },
+    { title: "الاسم بالإنجليزية", field: "name_en", ...draftCell(), minWidth: 120 },
+    { title: "القطاع", field: "sector", ...draftList("sectors"), minWidth: 130 },
+    { title: "الجهة", field: "entity", ...draftList("entities"), minWidth: 150 },
+    { title: "الإدارة", field: "department", ...draftCell(), minWidth: 110 },
+    { title: "المسمى الوظيفي", field: "title", ...draftList("titles"), minWidth: 130 },
+    { title: "الجوال", field: "mobile", ...draftCell({ formatter: ltrCell }), minWidth: 115 },
+    { title: "البريد الإلكتروني", field: "email", ...draftCell({ formatter: ltrCell }), minWidth: 160 },
+    { title: "ملاحظة", field: "note", ...draftCell(), minWidth: 120 },
     { title: "أرسله", field: "submitted_by", minWidth: 120 },
     { title: "تاريخ الإرسال", field: "submitted_text", minWidth: 140 },
     { title: "قرّره", field: "decided_by", minWidth: 110 },
@@ -362,24 +385,62 @@ const sentSheet = sheet("#sent", {
   ],
 });
 
+// Waiting or draft: what the check says now. Rejected: the reason. Approved: the new record.
+const checkText = (check) => [CHECK[check?.status] ?? "", ...(check?.messages || [])].filter(Boolean).join(" · ");
+function resultText(e) {
+  if (e.status === "pending" || e.status === "draft") return checkText(e.check);
+  if (e.status === "rejected") return `سبب الرفض: ${e.decision_note || "لم يُذكر"}`;
+  if (e.status === "cancelled") return "ألغاه مُرسله؛ لم يُنشئ شيئًا";
+  return `أصبح الشخص رقم ${e.person_id}`;
+}
+
 async function loadSent() {
   try {
+    await me();
     const rows = await api("GET", "/api/entries");
     await sentSheet.replaceData(rows.map((e) => ({
       ...e,
       status_label: ENTRY_STATUS[e.status]?.[0] ?? e.status,
-      // Waiting: what the check says now. Rejected: the reason. Approved: the new record.
-      result_text: e.status === "pending"
-        ? [CHECK[e.check?.status] ?? "", ...(e.check?.messages || [])].filter(Boolean).join(" · ")
-        : e.status === "rejected" ? `سبب الرفض: ${e.decision_note || "لم يُذكر"}` : `أصبح الشخص رقم ${e.person_id}`,
+      source_label: LABELS.sources[e.source] ?? e.source,
+      result_text: resultText(e),
       submitted_text: fmtDate(e.submitted_at),
       decided_text: fmtDate(e.decided_at),
+      actions: "",
     })));
     const waiting = rows.filter((e) => e.status === "pending").length;
-    $("#sent-count").textContent = waiting ? `(${waiting} بانتظار)` : "";
+    const drafts = rows.filter(ownDraft).length;
+    $("#sent-count").textContent = [waiting ? `${waiting} بانتظار` : "", drafts ? `${drafts} بانتظار تأكيدك` : ""]
+      .filter(Boolean).map((t) => `(${t})`).join(" ");
   } catch (e) { toast(e.message, true); }
 }
 $("#reload-sent").onclick = loadSent;
+
+let restoringSent = false;
+sentSheet.on("cellEdited", async (cell) => {
+  if (restoringSent) return;
+  const row = cell.getRow();
+  try {
+    const out = await api("PATCH", `/api/entries/${row.getData().id}`, { field: cell.getField(), value: cell.getValue() ?? "" });
+    await row.update({ check: out.check, result_text: checkText(out.check) });
+    row.reformat();
+    toast("حُفظ التصحيح وأُعيد التحقق");
+  } catch (e) {
+    restoringSent = true; cell.restoreOldValue(); restoringSent = false;
+    toast(e.message, true);
+  }
+});
+
+$("#sent").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-draft]");
+  if (!b) return;
+  const send = b.dataset.send === "1";
+  if (!send && !confirm("إلغاء هذه البطاقة؟ لن يُنشئ شيئًا، وتبقى في القائمة ملغاة.")) return;
+  try {
+    await api("POST", `/api/entries/${b.dataset.draft}/${send ? "confirm" : "cancel"}`);
+    toast(send ? "أُرسلت لاعتماد مدير المنصة" : "أُلغيت البطاقة");
+    await loadSent();
+  } catch (err) { toast(err.message, true); }
+});
 
 // ---- tabs -------------------------------------------------------------------------------
 const TABS = { entry: () => staging, existing: () => existing, sent: () => sentSheet };

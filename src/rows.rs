@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
 
+use axum::http::StatusCode;
+
 use crate::db::{ApiError, bad, not_found, rows_json};
 use crate::text::{self, normalize};
 
@@ -416,29 +418,86 @@ pub fn submit(tx: &Transaction, actor: Option<i64>, source: &str, rows: &[InRow]
         if plan.is_none() {
             continue;
         }
-        let r = &rows[i];
-        tx.execute(
-            "INSERT INTO entries (source, line, name_ar, name_en, sector, entity, department, title, mobile, email, note, submitted_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                source,
-                r.line,
-                text::clean(&r.name_ar),
-                text::clean(&r.name_en),
-                text::clean(&r.sector),
-                text::clean(&r.entity),
-                text::clean(&r.department),
-                text::clean(&r.title),
-                r.mobile.trim(),
-                r.email.trim(),
-                r.note.trim(),
-                actor
-            ],
-        )?;
         checked[i].status = "submitted";
-        checked[i].entry_id = Some(tx.last_insert_rowid());
+        checked[i].entry_id = Some(insert_entry(tx, source, &rows[i], actor, "pending")?);
     }
     Ok(checked)
+}
+
+fn insert_entry(tx: &Transaction, source: &str, r: &InRow, actor: Option<i64>, status: &str) -> rusqlite::Result<i64> {
+    tx.execute(
+        "INSERT INTO entries (source, line, name_ar, name_en, sector, entity, department, title, mobile, email, note, submitted_by, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            source,
+            r.line,
+            text::clean(&r.name_ar),
+            text::clean(&r.name_en),
+            text::clean(&r.sector),
+            text::clean(&r.entity),
+            text::clean(&r.department),
+            text::clean(&r.title),
+            r.mobile.trim(),
+            r.email.trim(),
+            r.note.trim(),
+            actor,
+            status
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+// ---- WhatsApp cards (FR-05): a draft until its sender confirms it ----------------------------
+
+/// Saves a card read from WhatsApp as a draft of `actor`, whatever its check says, so the sender
+/// can correct it. Returns the entry id and the check.
+pub fn draft(tx: &Transaction, actor: i64, source: &str, row: &InRow) -> Result<(i64, Checked), ApiError> {
+    let mut checked = check_own_draft(tx, row)?;
+    let id = insert_entry(tx, source, row, Some(actor), "draft")?;
+    checked.entry_id = Some(id);
+    Ok((id, checked))
+}
+
+/// A draft is compared with every waiting entry (it is not in the queue yet, so its id does not
+/// order it after them).
+fn check_own_draft(conn: &Connection, row: &InRow) -> Result<Checked, ApiError> {
+    let mut row = row.clone();
+    let id = row.entry_id.take();
+    let mut checked = check(conn, std::slice::from_ref(&row))?.pop().ok_or_else(not_found)?;
+    checked.entry_id = id;
+    Ok(checked)
+}
+
+/// The draft `id` of `user_id`. Anything else is refused.
+fn own_draft(conn: &Connection, id: i64, user_id: i64) -> Result<InRow, ApiError> {
+    let Some((row, status, submitted_by)) = entry_row(conn, id)? else { return Err(not_found()) };
+    if submitted_by != Some(user_id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "هذا الإدخال أرسله مستخدم آخر".into()));
+    }
+    if status != "draft" {
+        return Err(bad("هذا الإدخال ليس بانتظار تأكيدك"));
+    }
+    Ok(row)
+}
+
+/// The sender sends their draft for approval. It is checked again and must be ready; otherwise
+/// it stays a draft and the reasons are returned as the error.
+pub fn confirm_entry(tx: &Transaction, id: i64, user_id: i64) -> Result<Checked, ApiError> {
+    let row = own_draft(tx, id, user_id)?;
+    let mut checked = check_own_draft(tx, &row)?;
+    if checked.status != "ready" {
+        return Err(bad(format!("لم تُرسل للاعتماد: {}", checked.messages.join(" · "))));
+    }
+    tx.execute("UPDATE entries SET status = 'pending', submitted_at = datetime('now') WHERE id = ?1", [id])?;
+    checked.status = "submitted";
+    Ok(checked)
+}
+
+/// The sender cancels their draft. It stays in the table as 'cancelled'.
+pub fn cancel_entry(tx: &Transaction, id: i64, user_id: i64) -> Result<(), ApiError> {
+    own_draft(tx, id, user_id)?;
+    tx.execute("UPDATE entries SET status = 'cancelled' WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 /// A waiting entry as a row to check or save. None when it does not exist.
@@ -469,18 +528,20 @@ fn entry_row(conn: &Connection, id: i64) -> Result<Option<(InRow, String, Option
         .optional()?)
 }
 
-/// The check result of every waiting entry, keyed by entry id, as it would be on approval now.
+/// The check result of every waiting entry and every draft, keyed by entry id, as it would be
+/// on approval (or on confirmation) now.
 pub fn check_waiting(conn: &Connection) -> Result<HashMap<i64, Checked>, ApiError> {
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM entries WHERE status = 'pending' ORDER BY id")?
+        .prepare("SELECT id FROM entries WHERE status IN ('pending', 'draft') ORDER BY id")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = HashMap::new();
     for id in ids {
         // One at a time, as each is approved on its own (an earlier entry is found through the
         // waiting list, not through the same batch).
-        if let Some((row, _, _)) = entry_row(conn, id)? {
-            if let Some(c) = check(conn, &[row])?.pop() {
+        if let Some((row, status, _)) = entry_row(conn, id)? {
+            let c = if status == "draft" { Some(check_own_draft(conn, &row)?) } else { check(conn, &[row])?.pop() };
+            if let Some(c) = c {
                 out.insert(id, c);
             }
         }
@@ -488,13 +549,18 @@ pub fn check_waiting(conn: &Connection) -> Result<HashMap<i64, Checked>, ApiErro
     Ok(out)
 }
 
-/// The platform admin corrects one field of a waiting entry. The value is kept as typed.
-pub fn edit_entry(tx: &Transaction, id: i64, field: &str, value: &str) -> Result<(), ApiError> {
+/// Corrects one field of an entry, kept as typed: the platform admin on a waiting entry, or the
+/// sender on their own draft.
+pub fn edit_entry(tx: &Transaction, id: i64, field: &str, value: &str, user_id: i64, can_approve: bool) -> Result<(), ApiError> {
     if !ROW_FIELDS.contains(&field) {
         return Err(bad("هذا الحقل لا يُعدَّل"));
     }
     let Some((_, status, _)) = entry_row(tx, id)? else { return Err(not_found()) };
-    if status != "pending" {
+    if status == "draft" {
+        own_draft(tx, id, user_id)?;
+    } else if !can_approve {
+        return Err(ApiError(StatusCode::FORBIDDEN, "ليست لديك صلاحية لهذا الإجراء".into()));
+    } else if status != "pending" {
         return Err(bad("تم البت في هذا الإدخال مسبقًا"));
     }
     let value = if field == "note" { value.trim().to_string() } else { text::clean(value) };

@@ -22,7 +22,12 @@ const APPEND_ONLY: &[&str] = &["memos", "change_log"];
 /// sessions: every sign-in is already a row there (who, when); its token hash must not be copied.
 const NOT_LOGGED: &[&str] = &["change_log", "write_context", "sessions"];
 /// Columns that are secret: their changes are logged, but never their values.
-const HIDDEN_COLUMNS: &[(&str, &str)] = &[("user_credentials", "password_hash")];
+/// The WhatsApp card photo is personal data and a BLOB (JSON cannot hold it): it is not copied either.
+const HIDDEN_COLUMNS: &[(&str, &str)] = &[("user_credentials", "password_hash"), ("whatsapp_messages", "photo")];
+/// Tables whose definition in schema.sql may change in a way ALTER TABLE cannot make (a CHECK
+/// list, for example). When an older database has another definition, the table is rebuilt
+/// with the new one and every row is copied (see rebuild_changed_tables).
+const REBUILT_TABLES: &[&str] = &["entries"];
 /// Columns added to a table after it was first created: (table, column, definition).
 /// `CREATE TABLE IF NOT EXISTS` in schema.sql never changes a table that already exists, so an
 /// older database gets these here, before the schema runs (its indexes may use them). A new
@@ -40,6 +45,7 @@ pub fn open(path: &str, demo: bool) -> rusqlite::Result<Connection> {
         |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| text::normalize(&s))),
     )?;
     add_missing_columns(&conn)?;
+    rebuild_changed_tables(&conn)?;
     conn.execute_batch(SCHEMA)?;
     install_triggers(&conn)?;
     let empty: i64 = conn.query_row("SELECT count(*) = 0 FROM persons", [], |r| r.get(0))?;
@@ -68,6 +74,73 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
         if !has {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
         }
+    }
+    Ok(())
+}
+
+/// The `CREATE TABLE IF NOT EXISTS {table} (...)` statement of schema.sql (it ends with a line
+/// that is only ");").
+fn schema_statement(table: &str) -> Option<&'static str> {
+    let start = SCHEMA.find(&format!("CREATE TABLE IF NOT EXISTS {table} ("))?;
+    let len = SCHEMA[start..].find("\n);")? + 3;
+    Some(&SCHEMA[start..start + len])
+}
+
+/// A table definition without comments, quotes, "IF NOT EXISTS" and spacing, to compare the one
+/// stored in a database with the one in schema.sql.
+fn definition_shape(sql: &str) -> String {
+    let no_comments: String = sql.lines().map(|l| l.split("--").next().unwrap_or("")).collect::<Vec<_>>().join(" ");
+    no_comments.replace("IF NOT EXISTS", " ").replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn column_names(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Brings each table of REBUILT_TABLES to its schema.sql definition in an older database, with
+/// SQLite's documented procedure: foreign keys off; in one transaction create the new table,
+/// copy the rows (the columns both have), drop the old table, rename the new one, and check the
+/// foreign keys. The old table's triggers go with it; install_triggers makes them again, and
+/// schema.sql makes the indexes. The copy is not written to change_log: no data changes.
+fn rebuild_changed_tables(conn: &Connection) -> rusqlite::Result<()> {
+    for table in REBUILT_TABLES {
+        let Some(wanted) = schema_statement(table) else { continue };
+        let stored: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
+            .optional()?;
+        let Some(stored) = stored else { continue }; // a new database: schema.sql creates it
+        if definition_shape(&stored) == definition_shape(wanted) {
+            continue;
+        }
+        let temp = format!("{table}_rebuilt");
+        let create = wanted.replacen(&format!("CREATE TABLE IF NOT EXISTS {table} ("), &format!("CREATE TABLE {temp} ("), 1);
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let rebuilt = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN;")?;
+            conn.execute_batch(&create)?;
+            let old = column_names(conn, table)?;
+            let shared: Vec<String> = column_names(conn, &temp)?.into_iter().filter(|c| old.contains(c)).collect();
+            let cols = shared.join(", ");
+            conn.execute_batch(&format!(
+                "INSERT INTO {temp} ({cols}) SELECT {cols} FROM {table};
+                 DROP TABLE {table};
+                 ALTER TABLE {temp} RENAME TO {table};"
+            ))?;
+            let broken: i64 = conn.query_row(&format!("SELECT count(*) FROM pragma_foreign_key_check('{table}')"), [], |r| r.get(0))?;
+            if broken > 0 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                    Some(format!("rebuilding {table}: {broken} rows point to missing rows")),
+                ));
+            }
+            conn.execute_batch("COMMIT;")
+        })();
+        if rebuilt.is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        rebuilt?;
+        println!("table {table} brought to the current definition");
     }
     Ok(())
 }

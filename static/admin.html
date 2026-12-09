@@ -20,7 +20,7 @@
       <h2 class="grow" style="margin:0">الإدخالات بانتظار الاعتماد <span id="entries-count" class="muted"></span></h2>
       <button id="approve-ready" class="primary">اعتماد كل الجاهز الظاهر</button>
     </div>
-    <p class="muted" style="font-size:13px;margin-top:0">صفوف Excel التي أرسلها الموظفون (FR-06). لا يُنشأ شيء قبل الاعتماد: لا شخص ولا جهة جديدة.
+    <p class="muted" style="font-size:13px;margin-top:0">صفوف Excel التي أرسلها الموظفون (FR-06)، وبطاقات العمل التي أرسلوها عبر الواتساب وأكّدوها (FR-05؛ رابط «صورة البطاقة» يعرض الأصل). لا يُنشأ شيء قبل الاعتماد: لا شخص ولا جهة جديدة.
       صحّح أي خلية بالنقر مرتين (يُعاد التحقق)، ثم «اعتماد» أو «رفض» مع السبب. الاعتماد يتحقق مرة أخرى، والصف المكرر أو الخاطئ لا يُعتمد.</p>
     <div id="entries"></div>
   </div>
@@ -149,17 +149,21 @@ const entries = sheet("#entries", {
     {
       title: "إجراء", field: "actions", minWidth: 150, headerSort: false, headerFilter: false, download: false, clipboard: false,
       formatter: (cell) => {
-        const id = cell.getRow().getData().id;
+        const { id, has_photo } = cell.getRow().getData();
         return `<button class="primary" data-entry="${id}" data-approve="1">اعتماد</button>
-                <button class="danger" data-entry="${id}" data-approve="0">رفض</button>`;
+                <button class="danger" data-entry="${id}" data-approve="0">رفض</button>
+                ${has_photo ? `<a href="/api/entries/${id}/photo" target="_blank" rel="noopener">صورة البطاقة</a>` : ""}`;
       },
     },
+    { title: "المصدر", field: "source_label", minWidth: 90 },
   ],
 });
 
 async function loadEntries() {
   const rows = (await api("GET", "/api/entries")).filter((e) => e.status === "pending");
-  await entries.replaceData(rows.map((e) => ({ ...e, ...checkFields(e.check), submitted_text: fmtDate(e.submitted_at), actions: "" })));
+  await entries.replaceData(rows.map((e) => ({
+    ...e, ...checkFields(e.check), source_label: LABELS.sources[e.source] ?? e.source, submitted_text: fmtDate(e.submitted_at), actions: "",
+  })));
   $("#entries-count").textContent = rows.length ? `(${rows.length})` : "";
 }
 

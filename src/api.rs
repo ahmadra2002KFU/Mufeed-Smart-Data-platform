@@ -23,9 +23,18 @@ use crate::text;
 type Res = Result<Json<Value>, ApiError>;
 
 /// The whole server: the API, the pages (behind the sign-in check) and the cache header.
+#[cfg(test)]
 pub fn app(db: Db, static_dir: &str) -> Router {
-    router(db.clone())
-        .fallback_service(ServeDir::new(static_dir))
+    app_with(db, static_dir, None)
+}
+
+/// The server, with the WhatsApp webhook when it is configured (src/whatsapp.rs).
+pub fn app_with(db: Db, static_dir: &str, whatsapp: Option<std::sync::Arc<crate::whatsapp::Wa>>) -> Router {
+    let mut api = router(db.clone());
+    if let Some(wa) = whatsapp {
+        api = api.merge(crate::whatsapp::router(wa));
+    }
+    api.fallback_service(ServeDir::new(static_dir))
         .layer(axum::middleware::from_fn_with_state(db, auth::guard_pages))
         .layer(axum::middleware::map_response(revalidate))
 }
@@ -63,6 +72,9 @@ pub fn router(db: Db) -> Router {
         .route("/api/entries", get(list_entries))
         .route("/api/entries/{id}", patch(patch_entry))
         .route("/api/entries/{id}/decide", post(decide_entry))
+        .route("/api/entries/{id}/confirm", post(confirm_entry))
+        .route("/api/entries/{id}/cancel", post(cancel_entry))
+        .route("/api/entries/{id}/photo", get(entry_photo))
         .route("/api/consultants", get(list_consultants).post(create_consultant))
         .route("/api/consultants/{id}", patch(patch_consultant))
         .route("/api/persons/{id}/consultants", post(link_consultant))
@@ -457,10 +469,14 @@ async fn list_entries(user: User, State(db): State<Db>) -> Res {
         &c,
         "SELECT en.id, en.source, en.line, en.name_ar, en.name_en, en.sector, en.entity, en.department, en.title,
                 en.mobile, en.email, en.note, en.status, en.submitted_at, en.decided_at, en.decision_note, en.person_id,
-                en.submitted_by AS submitted_by_id, su.name AS submitted_by, du.name AS decided_by
+                en.submitted_by AS submitted_by_id, su.name AS submitted_by, du.name AS decided_by,
+                EXISTS (SELECT 1 FROM whatsapp_messages w WHERE w.entry_id = en.id AND w.photo IS NOT NULL) AS has_photo
          FROM entries en LEFT JOIN users su ON su.id = en.submitted_by LEFT JOIN users du ON du.id = en.decided_by
-         ORDER BY en.status <> 'pending', en.id DESC LIMIT 2000",
-        [],
+         WHERE en.status NOT IN ('draft', 'cancelled') OR en.submitted_by = ?1 OR ?2
+         ORDER BY en.status NOT IN ('pending', 'draft'), en.id DESC LIMIT 2000",
+        // A WhatsApp card not sent for approval (draft or cancelled) is seen by its sender and the
+        // platform admin only.
+        params![user.id, user.can(Perm::Approve)],
     )?;
     let checks = rows::check_waiting(&c)?;
     for e in &mut list {
@@ -472,13 +488,56 @@ async fn list_entries(user: User, State(db): State<Db>) -> Res {
     Ok(Json(json!(list)))
 }
 
-/// The platform admin corrects a waiting entry before deciding. Returns the entry checked again.
+/// The platform admin corrects a waiting entry before deciding, or a sender corrects their own
+/// WhatsApp draft. Returns the entry checked again.
 async fn patch_entry(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
-    user.need(Perm::Approve)?;
+    user.need(Perm::AddContact)?;
     let mut c = lock(&db);
-    write(&mut c, Some(user.id), "approval", |tx, _| rows::edit_entry(tx, id, &b.field, &value_text(&b.value)))?;
+    let source = if user.can(Perm::Approve) { "approval" } else { "whatsapp" };
+    write(&mut c, Some(user.id), source, |tx, actor| {
+        rows::edit_entry(tx, id, &b.field, &value_text(&b.value), actor.unwrap_or_default(), user.can(Perm::Approve))
+    })?;
     let check = rows::check_waiting(&c)?.remove(&id);
     Ok(Json(json!({ "ok": true, "check": check })))
+}
+
+/// The sender sends their WhatsApp draft for approval (FR-05), from the platform.
+async fn confirm_entry(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::AddContact)?;
+    let mut c = lock(&db);
+    let check = write(&mut c, Some(user.id), "whatsapp", |tx, _| rows::confirm_entry(tx, id, user.id))?;
+    Ok(Json(json!({ "ok": true, "check": check })))
+}
+
+/// The sender cancels their WhatsApp draft.
+async fn cancel_entry(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
+    user.need(Perm::AddContact)?;
+    let mut c = lock(&db);
+    write(&mut c, Some(user.id), "whatsapp", |tx, _| rows::cancel_entry(tx, id, user.id))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The card photo of a WhatsApp entry: for its sender and the platform admin only.
+async fn entry_photo(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Result<impl IntoResponse, ApiError> {
+    let c = lock(&db);
+    let found: Option<(Option<i64>, Vec<u8>, String)> = c
+        .query_row(
+            "SELECT en.submitted_by, w.photo, w.photo_type FROM entries en
+             JOIN whatsapp_messages w ON w.entry_id = en.id AND w.photo IS NOT NULL
+             WHERE en.id = ?1 ORDER BY w.id LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((sender, photo, kind)) = found else { return Err(not_found()) };
+    if sender != Some(user.id) && !user.can(Perm::Approve) {
+        return Err(ApiError(axum::http::StatusCode::FORBIDDEN, "ليست لديك صلاحية لهذا الإجراء".into()));
+    }
+    let kind = HeaderValue::from_str(&kind).unwrap_or(HeaderValue::from_static("application/octet-stream"));
+    Ok((
+        [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
+        photo,
+    ))
 }
 
 /// Approve: the entry becomes a person (checked again first). Reject: nothing is created.

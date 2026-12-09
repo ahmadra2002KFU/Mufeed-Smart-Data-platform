@@ -8,6 +8,17 @@
 //!   STATIC_DIR     web pages                          (default static)
 //!   SESSION_HOURS  how long a sign-in lasts           (default 12)
 //!   COOKIE_SECURE  1 = send the sign-in cookie over HTTPS only (set it when behind HTTPS)
+//! WhatsApp business cards (src/whatsapp.rs). All of these, or none (the feature is then off):
+//!   WHATSAPP_WEBHOOK_SECRET  secret part of the webhook address (24+ letters, digits, - or _)
+//!   BEVATEL_URL              Bevatel's chat address, e.g. https://chat.bevatel.com
+//!   BEVATEL_ACCOUNT_ID, BEVATEL_INBOX_ID, BEVATEL_TEAM_ID   numbers from Bevatel
+//!   BEVATEL_API_TOKEN        access token of the Bevatel user made for the platform
+//!   OMNIROUTE_BASE_URL       OpenAI-compatible model gateway, e.g. https://gateway.example/v1
+//!   OMNIROUTE_API_KEY        its key
+//!   CARD_MODEL               exact model id from the gateway's /v1/models (must read images)
+//!   PUBLIC_URL               the platform's public address, for links in replies
+//!   Optional: CARD_JSON_SCHEMA=0 (model refuses response_format), BEVATEL_CLOSE_WHEN_DONE=0
+//!   (keep the conversation open after «1» or «2»).
 //! Flags:
 //!   --demo            loads made-up test data when the database has no persons yet, and prints a
 //!                     temporary password for every test user that has none
@@ -31,6 +42,9 @@ mod workflow_tests;
 mod db;
 mod rows;
 mod text;
+mod whatsapp;
+#[cfg(test)]
+mod whatsapp_tests;
 
 use std::{path::PathBuf, sync::Arc, sync::Mutex, time::Duration};
 
@@ -137,7 +151,25 @@ async fn main() {
         }
     });
 
-    let app = api::app(db, &static_dir);
+    // WhatsApp business cards through Bevatel (FR-05): on only when every setting is present.
+    let whatsapp = match whatsapp::Config::from_env() {
+        Ok(None) => None,
+        Ok(Some(cfg)) => match whatsapp::Wa::new(db.clone(), cfg) {
+            Ok(wa) => {
+                println!("WhatsApp cards: on (webhook path /api/whatsapp/bevatel/<secret>)");
+                Some(wa)
+            }
+            Err(e) => {
+                eprintln!("WhatsApp cards: off ({e})");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("WhatsApp cards: off ({e})");
+            None
+        }
+    };
+    let app = api::app_with(db, &static_dir, whatsapp);
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("cannot listen on BIND address");
     println!("Smart Client Directory on http://{bind}  (database: {})", db_path.display());
     axum::serve(listener, app).await.expect("server stopped");

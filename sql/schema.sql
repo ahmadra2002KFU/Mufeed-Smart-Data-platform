@@ -183,6 +183,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS consultant_links_open ON consultant_links(cons
 -- Excel) entered by someone who is not the platform admin. The row is kept as typed. Nothing
 -- else is created until approval, which creates the person (and a new entity if needed) and
 -- sets person_id. A rejected entry stays here with the reason.
+-- A business card sent over WhatsApp (FR-05) starts as 'draft': its sender confirms it (or
+-- corrects it first), which makes it 'pending', or cancels it ('cancelled'; never deleted).
+-- A change to this definition is applied to older databases by db::rebuild_changed_tables.
 CREATE TABLE IF NOT EXISTS entries (
     id            INTEGER PRIMARY KEY,
     source        TEXT NOT NULL CHECK (source IN ('excel', 'whatsapp')),
@@ -198,13 +201,33 @@ CREATE TABLE IF NOT EXISTS entries (
     note          TEXT NOT NULL DEFAULT '',
     submitted_by  INTEGER REFERENCES users(id),
     submitted_at  TEXT NOT NULL DEFAULT (datetime('now')),
-    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('draft', 'pending', 'approved', 'rejected', 'cancelled')),
     decided_by    INTEGER REFERENCES users(id),
     decided_at    TEXT,
     decision_note TEXT NOT NULL DEFAULT '',
     person_id     INTEGER REFERENCES persons(id)
 );
 CREATE INDEX IF NOT EXISTS entries_status ON entries(status);
+
+-- WhatsApp messages (through Bevatel) the platform acted on: only messages from a registered,
+-- active user reach this table; nothing is kept from any other number. One row per Bevatel
+-- message id, so a message is never handled twice. The card photo is personal data: it is
+-- shown only to its sender and the platform admin, and never copied to change_log
+-- (HIDDEN_COLUMNS in src/db.rs).
+CREATE TABLE IF NOT EXISTS whatsapp_messages (
+    id              INTEGER PRIMARY KEY,
+    message_id      INTEGER NOT NULL UNIQUE,  -- Bevatel (Chatwoot) message id
+    conversation_id INTEGER NOT NULL,         -- Bevatel conversation number
+    user_id         INTEGER NOT NULL REFERENCES users(id),
+    kind            TEXT NOT NULL CHECK (kind IN ('card', 'confirm', 'cancel', 'other')),
+    entry_id        INTEGER REFERENCES entries(id),
+    photo           BLOB,
+    photo_type      TEXT NOT NULL DEFAULT '',
+    outcome         TEXT NOT NULL DEFAULT '',  -- what the platform did, in words
+    received_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS whatsapp_messages_entry ON whatsapp_messages(entry_id);
 
 -- Permanent change log: who, when, which row, before and after. Append-only.
 CREATE TABLE IF NOT EXISTS change_log (
