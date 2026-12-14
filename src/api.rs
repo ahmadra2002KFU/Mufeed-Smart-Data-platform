@@ -161,6 +161,10 @@ async fn meta(user: User, State(db): State<Db>) -> Res {
                      WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons
              FROM entities e ORDER BY e.name", [])?,
         "titles": rows_json(&c, "SELECT id, name, sort_order, is_other, active FROM job_titles ORDER BY is_other, sort_order, name", [])?,
+        // The departments already written for each entity: the choices offered when entering a
+        // person (a new one may still be typed; there is no list of departments to manage).
+        "departments": rows_json(&c,
+            "SELECT DISTINCT entity_id, department AS name FROM positions WHERE department <> '' ORDER BY entity_id, department", [])?,
         "users": users,
     })))
 }

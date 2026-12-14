@@ -105,12 +105,10 @@ function makeTable(el, table, title, columns, data) {
 
 // ---- entries waiting for approval (FR-06) -----------------------------------------------
 const CHECK = { ready: ["جاهز", "ok"], duplicate: ["مكرر", "warn"], error: ["خطأ", "bad"] };
-// Lists for the editors, refilled on every refresh.
-const editLists = { sectors: [], entities: [], titles: [] };
-const listEditor = (key) => ({
-  editor: "list",
-  editorParams: () => ({ values: editLists[key], autocomplete: true, freetext: true, allowEmpty: true, listOnEmpty: true }),
-});
+// Sector, entity, department and title are picked from lists (entryChoices in app.js), refilled
+// on every refresh.
+let choices = null;
+const listCol = (field) => entryCol(() => choices, field);
 const checkFields = (check) => ({
   check_status: check?.status ?? "",
   check_label: CHECK[check?.status]?.[0] ?? "",
@@ -128,19 +126,12 @@ const entries = sheet("#entries", {
       title: "التحقق", field: "check_label", minWidth: 95, ...lookupCol(Object.fromEntries(Object.values(CHECK).map(([l]) => [l, l]))),
       formatter: (cell) => `<span class="badge ${CHECK[cell.getRow().getData().check_status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
     },
-    {
-      title: "نتيجة التحقق", field: "check_text", minWidth: 260,
-      formatter: (cell) => {
-        const d = cell.getRow().getData();
-        return `<div class="msgs">${esc(d.check_text)}${d.duplicate_of ? ` <a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : ""}</div>`;
-      },
-    },
     { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 140 },
     { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 120 },
-    { title: "القطاع", field: "sector", ...listEditor("sectors"), minWidth: 140 },
-    { title: "الجهة", field: "entity", ...listEditor("entities"), minWidth: 160 },
-    { title: "الإدارة", field: "department", editor: "input", minWidth: 110 },
-    { title: "المسمى الوظيفي", field: "title", ...listEditor("titles"), minWidth: 140 },
+    { title: "القطاع", field: "sector", ...listCol("sector"), minWidth: 140 },
+    { title: "الجهة", field: "entity", ...listCol("entity"), minWidth: 160 },
+    { title: "الإدارة", field: "department", ...listCol("department"), minWidth: 110 },
+    { title: "المسمى الوظيفي", field: "title", ...listCol("title"), minWidth: 140 },
     { title: "الجوال", field: "mobile", editor: "input", formatter: ltrCell, minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", editor: "input", formatter: ltrCell, minWidth: 160 },
     { title: "ملاحظة", field: "note", editor: "input", minWidth: 130 },
@@ -156,6 +147,7 @@ const entries = sheet("#entries", {
       },
     },
     { title: "المصدر", field: "source_label", minWidth: 90 },
+    msgCol("نتيجة التحقق", "check_text", openExisting),
   ],
 });
 
@@ -172,7 +164,7 @@ entries.on("cellEdited", async (cell) => {
   if (restoringEntry) return;
   const row = cell.getRow();
   try {
-    const out = await api("PATCH", `/api/entries/${row.getData().id}`, { field: cell.getField(), value: cell.getValue() ?? "" });
+    const out = await saveEntryCell(row, cell.getField(), cell.getValue(), choices);
     await row.update(checkFields(out.check));
     row.reformat();
     toast("حُفظ التصحيح وأُعيد التحقق");
@@ -292,9 +284,7 @@ async function refresh() {
   refill(users, { "": "—", ...idMap(meta.users) });
   // Only active users with the account manager role can be put in charge of a sector.
   refill(managers, { "": "—", ...idMap(meta.users.filter((u) => u.role === "account_manager" && u.status === "active")) });
-  editLists.sectors = meta.sectors.map((s) => s.name);
-  editLists.entities = meta.entities.filter((e) => e.status === "active").map((e) => e.name);
-  editLists.titles = meta.titles.filter((t) => t.active).map((t) => t.name);
+  choices = entryChoices(meta);
   const sectorOptions = meta.sectors.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
   $("#e-sector").innerHTML = sectorOptions;
   const role = $("#u-role").value;

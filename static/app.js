@@ -277,19 +277,25 @@ function sheet(el, { title, columnDefaults, ...options }) {
     columnDefaults: { headerFilter: "input", headerFilterPlaceholder: "تصفية…", headerFilterFunc: textFilter, ...columnDefaults },
     ...options,
   });
-  if (title) addSheetBar(table, node, title, editable);
+  const picks = options.columns.some((c) => c.cssClass === "pick-col");
+  if (title) addSheetBar(table, node, title, editable, picks);
   return table;
 }
 
 // Bar above a sheet: rows shown, clear filters, hints, and download as Excel.
-function addSheetBar(table, node, title, editable) {
+function addSheetBar(table, node, title, editable, picks) {
   const bar = document.createElement("div");
   bar.className = "sheet-bar";
+  const hints = [
+    editable ? "للتعديل: انقر مرتين على الخلية أو اضغط Enter" : "",
+    picks ? "الخلية ذات ▾ تفتح قائمتها بنقرة" : "",
+    "للنسخ: حدّد الخلايا ثم Ctrl+C",
+  ].filter(Boolean);
   bar.innerHTML = `
     <span class="count"></span>
     <button type="button" class="clear-filters" hidden>إلغاء التصفية</button>
     <span class="grow"></span>
-    <span class="hint">${editable ? "للتعديل: انقر مرتين على الخلية أو اضغط Enter · " : ""}للنسخ: حدّد الخلايا ثم Ctrl+C</span>
+    <span class="hint">${hints.join(" · ")}</span>
     <button type="button" class="download" title="الصفوف والأعمدة المعروضة الآن">تنزيل Excel</button>`;
   node.before(bar);
   const update = () => {
@@ -333,5 +339,115 @@ function lookupCol(map, editable = false) {
     headerFilter: "list", headerFilterParams: { values: map, clearable: true }, headerFilterFunc: "=",
     accessorDownload: label, accessorClipboard: label,
     ...(editable ? { editor: "list", editorParams: { values: map } } : {}),
+  };
+}
+
+// The check result of entry rows (why a row is not ready): a narrow one-line column, placed at the
+// end of the sheet; the full text shows on hover. link(rowData) may put a link before the text.
+// The status badge stays at the start, so rows with a problem are still seen at once.
+function msgCol(title, field, link) {
+  return {
+    title, field, width: 220, headerSort: false, cssClass: "msg-col",
+    tooltip: (e, cell) => cell.getValue() || "",
+    formatter: (cell) => {
+      const l = link ? link(cell.getRow().getData()) : "";
+      return `${l ? `${l} · ` : ""}${esc(cell.getValue())}`;
+    },
+  };
+}
+
+// For msgCol: a duplicate row links to the record it repeats.
+const openExisting = (d) => (d.duplicate_of ? `<a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : "");
+
+// ---- picking sector, entity, department and title from lists (decisions #29, #30) --------
+// Entry sheets (the grid, WhatsApp drafts, the approval queue) offer these as dropdowns, like
+// Excel's validation lists: ▾ marks the cell and one click opens its list (double click and
+// Enter too). The sector is picked from its list only. The entity list holds the row's sector
+// only; a name that is not in it may be typed, and the server adds it as a new entity of the
+// row's sector (typed rows at once, Excel and WhatsApp rows on approval). The department list
+// holds the departments already used in the row's entity, and a new one may be typed. A title that
+// is not in the list is saved under «أخرى» (the server's rule), so it may be typed too.
+const splitAliases = (s) => String(s ?? "").split(/[,،;؛\n]/).map((a) => a.trim()).filter(Boolean);
+
+function entryChoices(meta) {
+  const sectors = meta.sectors;
+  const entities = meta.entities.filter((e) => e.status === "active");
+  const titles = meta.titles.filter((t) => t.active).map((t) => t.name);
+  // The same matching as the server (src/rows.rs): a sector by name or number; an entity by its
+  // name or another name, and only when exactly one entity has it.
+  const sectorOf = (text) => {
+    const k = normalizeAr(text);
+    return k ? sectors.find((s) => normalizeAr(s.name) === k || String(s.sort_order) === k) : undefined;
+  };
+  const entityOf = (text) => {
+    const k = normalizeAr(text);
+    if (!k) return undefined;
+    const found = entities.filter((e) => [e.name, ...splitAliases(e.aliases)].some((n) => normalizeAr(n) === k));
+    return found.length === 1 ? found[0] : undefined;
+  };
+  return {
+    sector: () => sectors.map((s) => s.name),
+    entity: (row) => {
+      const s = sectorOf(row.sector);
+      return entities.filter((e) => !s || e.sector_id === s.id).map((e) => e.name);
+    },
+    department: (row) => {
+      const e = entityOf(row.entity);
+      return e ? meta.departments.filter((d) => d.entity_id === e.id).map((d) => d.name) : [];
+    },
+    title: () => titles,
+    // What else changes after a pick: the entity decides the sector, and a sector that is not the
+    // entity's empties the entity. Returns { field: value } ({} when nothing changes).
+    follow(row, field) {
+      const e = entityOf(row.entity);
+      if (field === "entity" && e) {
+        const name = sectors.find((s) => s.id === e.sector_id)?.name;
+        return name && name !== row.sector ? { sector: name } : {};
+      }
+      const s = sectorOf(row.sector);
+      return field === "sector" && s && e && e.sector_id !== s.id ? { entity: "" } : {};
+    },
+  };
+}
+
+// One entry column picked from a page's entryChoices (getChoices() gives them once loaded). The
+// rule lives here: the sector from its list only; entity, department and title may be typed.
+const PICK_EMPTY = {
+  entity: "لا جهة بهذا الاسم في القطاع؛ اكتب اسمها كاملًا لإضافتها جهةً جديدة (مع اختيار القطاع)",
+  department: "لا إدارات مسجلة لهذه الجهة؛ اكتب اسم الإدارة",
+};
+const entryCol = (getChoices, field, opts = {}) =>
+  pickCol((row) => getChoices()?.[field](row) ?? [], { freetext: field !== "sector", empty: PICK_EMPTY[field], ...opts });
+
+// Saves one corrected cell of a waiting entry or a WhatsApp draft, then what follows from it
+// (choices.follow: the entity's sector, or an emptied entity). Returns the server's last answer.
+async function saveEntryCell(row, field, value, choices) {
+  const url = `/api/entries/${row.getData().id}`;
+  let out = await api("PATCH", url, { field, value: value ?? "" });
+  for (const [f, v] of Object.entries(choices ? choices.follow(row.getData(), field) : {})) {
+    out = await api("PATCH", url, { field: f, value: v });
+    await row.update({ [f]: v });
+  }
+  return out;
+}
+
+// A column whose value is picked from a list. choices(rowData) gives the values; freetext lets a
+// value that is not in the list be typed; empty is shown when the list has nothing; editable
+// (optional) limits the rows that may change. The cell value stays plain text, so copy, filter
+// and download are unchanged.
+function pickCol(choices, { freetext = false, empty, editable } = {}) {
+  const canEdit = (cell) => !editable || editable(cell);
+  return {
+    cssClass: "pick-col",
+    editor: "list",
+    editorParams: (cell) => ({
+      values: choices(cell.getRow().getData()), autocomplete: true, freetext, allowEmpty: true, listOnEmpty: true,
+      placeholderEmpty: empty ?? (freetext ? "لا خيارات بعد؛ اكتب القيمة" : "لا خيارات"),
+    }),
+    ...(editable ? { editable } : {}),
+    formatter: (cell) => `${esc(cell.getValue())}${canEdit(cell) ? '<span class="pick" aria-hidden="true">▾</span>' : ""}`,
+    cellClick: (e, cell) => {
+      if (canEdit(cell) && !cell.getElement().classList.contains("tabulator-editing")) cell.edit();
+    },
   };
 }

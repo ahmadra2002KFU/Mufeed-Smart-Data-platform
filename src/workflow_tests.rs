@@ -165,6 +165,35 @@ async fn excel_rows_wait_for_the_platform_admin() {
     let (_, _, out) = call(&t, "POST", "/api/rows/commit", Some(&user), Some(typed)).await;
     assert_eq!(statuses(&out), vec!["saved"]);
 
+    // Decision #30: a new entity is also added from the grid. A typed row with a new entity and its
+    // sector is saved at once, and the entity is created by the employee who typed it.
+    let new_entity = row("n", "بجهة جديدة", "الطاقة والتعدين", "شركة مضافة من الجدول", "مدير المشاريع", "0500000080", "");
+    let (_, _, checked) = call(&t, "POST", "/api/rows/check", Some(&user), Some(json!({ "rows": [new_entity.clone()] }))).await;
+    assert_eq!(statuses(&checked), vec!["ready"], "{checked}");
+    assert!(checked[0]["messages"].to_string().contains("جهة جديدة"), "{checked}");
+    let (_, _, out) =
+        call(&t, "POST", "/api/rows/commit", Some(&user), Some(json!({ "source": "grid", "rows": [new_entity] }))).await;
+    assert_eq!(statuses(&out), vec!["saved"], "{out}");
+    let (sector, by): (String, i64) = crate::db::lock(&t.db)
+        .query_row(
+            "SELECT s.name, e.created_by FROM entities e JOIN sectors s ON s.id = e.sector_id WHERE e.name = 'شركة مضافة من الجدول'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((sector.as_str(), by), ("الطاقة والتعدين", 2));
+
+    // The departments already used in each entity are offered when entering a person.
+    let (_, _, meta) = call(&t, "GET", "/api/meta", Some(&user), None).await;
+    let of_entity_1: Vec<&str> = meta["departments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["entity_id"] == 1)
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(of_entity_1, vec!["إدارة المشتريات", "الإدارة العامة لتقنية المعلومات"], "{meta}");
+
     // R7 data: everyone sees the sent entries and their check.
     let (_, _, list) = call(&t, "GET", "/api/entries", Some(&user), None).await;
     let mine = list.as_array().unwrap().iter().find(|e| e["id"] == entry).unwrap();

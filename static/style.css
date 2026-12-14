@@ -279,7 +279,15 @@ button:disabled { opacity: .5; cursor: default; }
 .tabulator-row.tabulator-range-highlight.tabulator-range-selected .tabulator-cell.tabulator-range-row-header { background-color: var(--violet-deep); color: #fff; }
 
 .tabulator .tabulator-cell.locked { background: #f4f1f8; color: var(--muted); }
+/* Cells picked from a list (pickCol in app.js): ▾ at the cell's end, as in Excel's dropdowns. */
+.tabulator .tabulator-row .tabulator-cell.pick-col { position: relative; padding-inline-end: 20px; }
+.tabulator .tabulator-cell.pick-col:has(.pick) { cursor: pointer; }
+.tabulator .tabulator-cell .pick {
+  position: absolute; inset-inline-end: 6px; top: 50%; transform: translateY(-50%);
+  color: var(--violet-deep); font-size: 12px; line-height: 1;
+}
 .tabulator .msgs { white-space: normal; font-size: 12px; line-height: 1.5; }
+.tabulator .tabulator-cell.msg-col { font-size: 12px; color: var(--muted); }
 .tabulator .wrap { white-space: normal; font-size: 13px; line-height: 1.6; }
 .tabulator bdi { white-space: nowrap; }
 .tabulator-row.row-error { background: #fff5f4; }

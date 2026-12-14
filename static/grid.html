@@ -45,7 +45,9 @@
     <div id="staging"></div>
     <p class="muted" style="font-size:13px">
       الصفوف المكتوبة يدويًا تُحفظ مباشرة. صفوف ملف Excel أو الملصوقة من Excel تُرسل لاعتماد مدير المنصة، ولا تظهر في الدليل حتى تُعتمد
-      (تابعها في «الإدخالات المرسلة للاعتماد»). الجهة غير الموجودة تُضاف إذا كُتب قطاعها. المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
+      (تابعها في «الإدخالات المرسلة للاعتماد»). القطاع يُختار من القائمة. الجهة تُختار من جهات القطاع، أو يُكتب اسم جهة جديدة
+      فتُضاف إلى القطاع المختار (مع الحفظ، أو عند اعتماد صف Excel). الإدارة تُختار من إدارات الجهة المسجلة أو تُكتب.
+      المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
       التكرار يُكشف بالجوال أو البريد، والصف المكرر لا يُحفظ. القائمة محفوظة في هذا المتصفح حتى تحفظها أو تفرغها.
       «تنزيل Excel» فوق الجدول ينزّل الصفوف المعروضة مع نتيجة التحقق، لمراجعة غير المحفوظ منها.
     </p>
@@ -86,16 +88,13 @@ const STATUS = {
 };
 let seq = Date.now();
 const newKey = () => "k" + seq++;
-let lists = { sectors: [], entities: [], titles: [] };
+// Sector, entity, department and title are picked from lists (entryChoices in app.js).
+let choices = null;
 
 async function loadLists() {
-  const meta = await loadMeta(true);
-  lists = {
-    sectors: meta.sectors.map((s) => s.name),
-    entities: meta.entities.filter((e) => e.status === "active").map((e) => e.name),
-    titles: meta.titles.filter((t) => t.active).map((t) => t.name),
-  };
+  choices = entryChoices(await loadMeta(true));
 }
+const listCol = (field, opts) => entryCol(() => choices, field, opts);
 
 const pick = (r) => Object.fromEntries(["key", "line", ...FIELDS].map((f) => [f, r[f] ?? (f === "line" ? null : "")]));
 // Rows from a file (they have a line number) or pasted from Excel are Excel entries (FR-06,
@@ -116,11 +115,6 @@ function persist() {
   renderCounts();
 }
 
-const listEditor = (key, freetext) => ({
-  editor: "list",
-  editorParams: () => ({ values: lists[key], autocomplete: true, freetext, allowEmpty: true, listOnEmpty: true }),
-});
-
 const staging = sheet("#staging", {
   title: "صفوف الإدخال",
   data: loadStaged(),
@@ -139,22 +133,16 @@ const staging = sheet("#staging", {
       headerFilter: "list", headerFilterParams: { values: Object.values(STATUS).map(([l]) => l), clearable: true }, headerFilterFunc: "=",
       formatter: (cell) => `<span class="badge ${STATUS[cell.getRow().getData().status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
     },
-    {
-      title: "نتيجة التحقق", field: "messages_text", width: 320, headerSort: false,
-      formatter: (cell) => {
-        const d = cell.getRow().getData();
-        return `<div class="msgs">${esc(d.messages_text)}${d.duplicate_of ? ` <a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : ""}</div>`;
-      },
-    },
     { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 150 },
     { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 130 },
-    { title: "القطاع", field: "sector", ...listEditor("sectors", false), minWidth: 150 },
-    { title: "الجهة", field: "entity", ...listEditor("entities", true), minWidth: 170 },
-    { title: "الإدارة", field: "department", editor: "input", minWidth: 120 },
-    { title: "المسمى الوظيفي", field: "title", ...listEditor("titles", true), minWidth: 150 },
+    { title: "القطاع", field: "sector", ...listCol("sector"), minWidth: 150 },
+    { title: "الجهة", field: "entity", ...listCol("entity"), minWidth: 170 },
+    { title: "الإدارة", field: "department", ...listCol("department"), minWidth: 120 },
+    { title: "المسمى الوظيفي", field: "title", ...listCol("title"), minWidth: 150 },
     { title: "الجوال", field: "mobile", editor: "input", minWidth: 120 },
     { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
     { title: "ملاحظة", field: "note", editor: "input", minWidth: 150 },
+    msgCol("نتيجة التحقق", "messages_text", openExisting),
     {
       title: "", width: 44, headerSort: false, headerFilter: false, hozAlign: "center", download: false, clipboard: false,
       formatter: () => `<span title="إزالة من القائمة (لا يمس قاعدة البيانات)" style="cursor:pointer;color:var(--bad)">✕</span>`,
@@ -165,7 +153,8 @@ const staging = sheet("#staging", {
 
 let checkTimer;
 staging.on("cellEdited", (cell) => {
-  cell.getRow().update(unchecked());
+  const row = cell.getRow();
+  row.update({ ...unchecked(), ...(choices ? choices.follow(row.getData(), cell.getField()) : {}) });
   persist();
   clearTimeout(checkTimer);
   checkTimer = setTimeout(() => checkAll().catch((e) => toast(e.message, true)), 600);
@@ -340,7 +329,7 @@ const CHECK = { ready: "جاهز", duplicate: "مكرر", error: "خطأ" };
 // A WhatsApp draft is corrected by its sender only (the server checks it too).
 const ownDraft = (d) => d.status === "draft" && d.submitted_by_id === ME?.id;
 const draftCell = (extra = {}) => ({ editor: "input", editable: (cell) => ownDraft(cell.getRow().getData()), ...extra });
-const draftList = (key) => ({ ...listEditor(key, true), editable: (cell) => ownDraft(cell.getRow().getData()) });
+const draftList = (field) => listCol(field, { editable: (cell) => ownDraft(cell.getRow().getData()) });
 const sentSheet = sheet("#sent", {
   title: "الإدخالات المرسلة للاعتماد",
   index: "id",
@@ -371,10 +360,10 @@ const sentSheet = sheet("#sent", {
     { title: "المصدر", field: "source_label", minWidth: 90 },
     { title: "الاسم بالعربية", field: "name_ar", ...draftCell(), minWidth: 140 },
     { title: "الاسم بالإنجليزية", field: "name_en", ...draftCell(), minWidth: 120 },
-    { title: "القطاع", field: "sector", ...draftList("sectors"), minWidth: 130 },
-    { title: "الجهة", field: "entity", ...draftList("entities"), minWidth: 150 },
-    { title: "الإدارة", field: "department", ...draftCell(), minWidth: 110 },
-    { title: "المسمى الوظيفي", field: "title", ...draftList("titles"), minWidth: 130 },
+    { title: "القطاع", field: "sector", ...draftList("sector"), minWidth: 130 },
+    { title: "الجهة", field: "entity", ...draftList("entity"), minWidth: 150 },
+    { title: "الإدارة", field: "department", ...draftList("department"), minWidth: 110 },
+    { title: "المسمى الوظيفي", field: "title", ...draftList("title"), minWidth: 130 },
     { title: "الجوال", field: "mobile", ...draftCell({ formatter: ltrCell }), minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", ...draftCell({ formatter: ltrCell }), minWidth: 160 },
     { title: "ملاحظة", field: "note", ...draftCell(), minWidth: 120 },
@@ -420,7 +409,7 @@ sentSheet.on("cellEdited", async (cell) => {
   if (restoringSent) return;
   const row = cell.getRow();
   try {
-    const out = await api("PATCH", `/api/entries/${row.getData().id}`, { field: cell.getField(), value: cell.getValue() ?? "" });
+    const out = await saveEntryCell(row, cell.getField(), cell.getValue(), choices);
     await row.update({ check: out.check, result_text: checkText(out.check) });
     row.reformat();
     toast("حُفظ التصحيح وأُعيد التحقق");
