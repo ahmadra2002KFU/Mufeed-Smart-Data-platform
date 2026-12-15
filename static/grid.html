@@ -114,11 +114,21 @@ function loadStaged() {
 function persist() {
   try { localStorage.setItem("staging", JSON.stringify(staging.getData())); } catch { /* not remembered */ }
   renderCounts();
+  renderLineColumn();
 }
+// «سطر» is the row's line in the uploaded Excel file, so the column shows only while the list
+// holds rows that came from a file (decision #37). The number itself stays in the row either way.
+const hasFileRows = (rows) => rows.some((r) => r.line);
+function renderLineColumn() {
+  const column = staging.getColumn("line");
+  const show = hasFileRows(staging.getData());
+  if (column.isVisible() !== show) (show ? column.show() : column.hide());
+}
+const staged = loadStaged();
 
 const staging = sheet("#staging", {
   title: "صفوف الإدخال",
-  data: loadStaged(),
+  data: staged,
   index: "key",
   height: "62vh",
   placeholder: "لا توجد صفوف. أضف صفًا، أو ارفع ملف Excel، أو الصق صفوفًا من Excel.",
@@ -128,12 +138,7 @@ const staging = sheet("#staging", {
     row.getElement().classList.toggle("row-duplicate", s === "duplicate");
   },
   columns: [
-    { title: "سطر", field: "line", width: 64, headerSort: false },
-    {
-      title: "الحالة", field: "status_label", width: 110, headerSort: true,
-      headerFilter: "list", headerFilterParams: { values: Object.values(STATUS).map(([l]) => l), clearable: true }, headerFilterFunc: "=",
-      formatter: (cell) => `<span class="badge ${STATUS[cell.getRow().getData().status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
-    },
+    { title: "سطر", field: "line", width: 64, headerSort: false, visible: hasFileRows(staged) },
     { title: "الاسم بالعربية", field: "name_ar", editor: "input", minWidth: 150 },
     { title: "الاسم بالإنجليزية", field: "name_en", editor: "input", minWidth: 130 },
     { title: "القطاع", field: "sector", ...listCol("sector"), minWidth: 150 },
@@ -144,7 +149,13 @@ const staging = sheet("#staging", {
     { title: "الجوال", field: "mobile", editor: "input", minWidth: 120 },
     { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
     { title: "ملاحظة", field: "note", editor: "input", minWidth: 150 },
+    // The two columns the check fills in come after the typed ones, the status last (decisions #31, #36).
     msgCol("نتيجة التحقق", "messages_text", openExisting),
+    {
+      title: "الحالة", field: "status_label", width: 110, headerSort: true,
+      headerFilter: "list", headerFilterParams: { values: Object.values(STATUS).map(([l]) => l), clearable: true }, headerFilterFunc: "=",
+      formatter: (cell) => `<span class="badge ${STATUS[cell.getRow().getData().status]?.[1] ?? ""}">${esc(cell.getValue())}</span>`,
+    },
     {
       title: "", width: 44, headerSort: false, headerFilter: false, hozAlign: "center", download: false, clipboard: false,
       formatter: () => `<span title="إزالة من القائمة (لا يمس قاعدة البيانات)" style="cursor:pointer;color:var(--bad)">✕</span>`,
