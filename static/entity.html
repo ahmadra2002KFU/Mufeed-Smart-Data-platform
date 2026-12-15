@@ -20,6 +20,13 @@
     <div id="people"></div>
     <p class="muted" style="font-size:13px">كل مسمى ثابت يظهر في صف حتى لو لم يشغله أحد (صف رمادي).</p>
   </div>
+  <!-- The consultants linked to this entity's people. Everyone sees the number; the rows come
+       from the server only for the roles allowed to see consultant names (business rule 3). -->
+  <div class="panel">
+    <h2>المستشارون المرتبطون بأشخاص الجهة</h2>
+    <p class="muted" id="consultants-note" style="font-size:13px"></p>
+    <div id="entity-consultants"></div>
+  </div>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/tabulator-tables@6.7.1/dist/js/tabulator.min.js"></script>
 <script src="app.js"></script>
@@ -45,6 +52,38 @@ function buildRows(d) {
   return rows;
 }
 
+// A consultant is linked to a person, so an entity's consultants are those with an open link to
+// someone who works here now. `consultants` is in the answer only for the roles that may see names.
+function renderConsultants(d) {
+  const count = `عدد المستشارين النشطين المرتبطين بأشخاص هذه الجهة: ${d.consultant_count}.`;
+  if (!d.consultants) {
+    $("#consultants-note").textContent = `${count} الأسماء تظهر لفريق CRM والإدارة التنفيذية ومدير المنصة.`;
+    return;
+  }
+  $("#consultants-note").innerHTML = `${count} المستشار يُربط بالشخص لا بالجهة، فينتقل معه عند النقل. الربط وإنهاؤه من صفحة الشخص.
+    المستشار غير النشط (انتهى عقده) يظهر ولا يُحسب. <a href="consultants.html">كل المستشارين</a>`;
+  sheet("#entity-consultants", {
+    title: `مستشارو ${d.entity.name}`,
+    index: "link_id",
+    placeholder: "لا يوجد مستشار مرتبط بأشخاص هذه الجهة.",
+    data: d.consultants.map((k) => ({
+      ...k,
+      status_label: CONSULTANT_STATUS[k.status]?.[0] ?? k.status,
+      linked_by_text: k.linked_by || "—",
+      linked_text: fmtDate(k.linked_at),
+    })),
+    columns: [
+      { title: "المستشار", field: "name", minWidth: 150 },
+      { title: "مرجع العقد", field: "contract_ref", formatter: ltrCell, minWidth: 110 },
+      { title: "حالة المستشار", field: "status_label", formatter: badgeCell((r) => CONSULTANT_STATUS[r.status]?.[1] ?? ""), minWidth: 150 },
+      { title: "الشخص", field: "person", formatter: linkCell((r) => `person.html?id=${r.person_id}`), minWidth: 160 },
+      { title: "المسمى", field: "title", minWidth: 150 },
+      { title: "ربطه", field: "linked_by_text", minWidth: 120 },
+      { title: "تاريخ الربط", field: "linked_text", minWidth: 140 },
+    ],
+  });
+}
+
 (async () => {
   try {
     const d = await api("GET", `/api/entities/${param("id")}`);
@@ -59,6 +98,7 @@ function buildRows(d) {
       d.entity.aliases ? `أسماء أخرى: ${d.entity.aliases}` : "",
       `${d.persons.length} شخص`,
       `${fixed - vacant} من ${fixed} مسميات مشغولة`,
+      `المستشارون المرتبطون: ${d.consultant_count}`,
       d.entity.status === "archived" ? "(جهة مؤرشفة)" : "",
     ].filter(Boolean).join(" · ");
     const personLink = linkCell((r) => `person.html?id=${r.id}`);
@@ -80,6 +120,7 @@ function buildRows(d) {
         { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
       ],
     });
+    renderConsultants(d);
   } catch (e) { toast(e.message, true); }
 })();
 </script>

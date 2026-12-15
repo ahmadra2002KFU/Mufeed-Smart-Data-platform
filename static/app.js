@@ -119,6 +119,9 @@ const LABELS = {
   },
   kinds: { mobile: "جوال", email: "بريد" },
 };
+// A consultant's state: label and badge kind. Inactive means the contract ended: the consultant
+// stays listed and linked, is no longer counted, and cannot be linked to anyone new.
+const CONSULTANT_STATUS = { active: ["نشط", "ok"], inactive: ["غير نشط (انتهى العقد)", ""] };
 
 // [page, label, permission needed to see the link]
 const NAV = [

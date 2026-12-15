@@ -119,6 +119,96 @@ async fn consultants_are_managed_by_crm_and_admin_and_links_are_kept() {
     assert_eq!(open[0]["entity"], "وزارة تجريبية للخدمات");
 }
 
+// C5: the consultants of an entity -------------------------------------------------------------
+
+async fn entity_view(t: &T, cookie: &str, id: i64) -> Value {
+    let (s, _, out) = call(t, "GET", &format!("/api/entities/{id}"), Some(cookie), None).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    out
+}
+
+/// (consultant, person) of every row of an entity's consultants, in the server's order.
+fn linked(view: &Value) -> Vec<(String, String)> {
+    let rows = view["consultants"].as_array().expect("the role sees consultant names");
+    rows.iter().map(|r| (r["name"].as_str().unwrap().to_string(), r["person"].as_str().unwrap().to_string())).collect()
+}
+
+#[tokio::test]
+async fn an_entity_shows_the_consultants_of_its_people_to_the_allowed_roles_only() {
+    let t = setup();
+    let admin = sign_in(&t, ADMIN, PW).await;
+    let crm = sign_in(&t, CRM, PW).await;
+    let user = sign_in(&t, USER, PW).await;
+    let (a, b) = ("مستشار تجريبي أ", "مستشار تجريبي ب");
+    let (ahmed, sara, khaled) = ("أحمد التجريبي", "سارة الاختبار", "خالد المثال");
+    let pair = |k: &str, p: &str| (k.to_string(), p.to_string());
+
+    // The test data: entity 1 has Ahmed (consultants A and B) and Sara (none), entity 3 has
+    // Khaled (consultant A), entity 2 has nobody.
+    // Everyone gets the number. A user and an account manager never get a name (business rule 3).
+    for email in [USER, MANAGER] {
+        let view = entity_view(&t, &sign_in(&t, email, PW).await, 1).await;
+        assert_eq!(view["consultant_count"], 2, "{email}");
+        assert!(view.get("consultants").is_none() && !view.to_string().contains("مستشار تجريبي"), "{email}: {view}");
+    }
+    // CRM, the executives and the platform admin get one row for each link, with its person.
+    for email in [CRM, EXECUTIVE, ADMIN] {
+        let view = entity_view(&t, &sign_in(&t, email, PW).await, 1).await;
+        assert_eq!(view["consultant_count"], 2, "{email}");
+        assert_eq!(linked(&view), [pair(a, ahmed), pair(b, ahmed)], "{email}");
+        let row = &view["consultants"][0];
+        assert_eq!(
+            (row["person_id"].as_i64(), row["title"].as_str(), row["contract_ref"].as_str(), row["status"].as_str()),
+            (Some(1), Some("مدير تقنية المعلومات"), Some("TEST-001"), Some("active")),
+            "{email}"
+        );
+    }
+    let view = entity_view(&t, &crm, 3).await;
+    assert_eq!((view["consultant_count"].as_i64(), linked(&view)), (Some(1), vec![pair(a, khaled)]));
+    let view = entity_view(&t, &crm, 2).await;
+    assert_eq!((view["consultant_count"].as_i64(), linked(&view)), (Some(0), vec![]));
+
+    // One consultant linked to two people of the entity is counted once and shown on two rows.
+    assert_eq!(call(&t, "POST", "/api/persons/2/consultants", Some(&crm), Some(json!({ "consultant_id": 1 }))).await.0, StatusCode::OK);
+    let view = entity_view(&t, &crm, 1).await;
+    assert_eq!(view["consultant_count"], 2);
+    assert_eq!(linked(&view), [pair(a, ahmed), pair(a, sara), pair(b, ahmed)]);
+
+    // A consultant whose contract ended stays on the list, marked, and is no longer counted.
+    let inactive = json!({ "field": "status", "value": "inactive" });
+    assert_eq!(call(&t, "PATCH", "/api/consultants/2", Some(&crm), Some(inactive)).await.0, StatusCode::OK);
+    let view = entity_view(&t, &crm, 1).await;
+    assert_eq!(view["consultant_count"], 1);
+    assert_eq!(linked(&view), [pair(a, ahmed), pair(a, sara), pair(b, ahmed)]);
+    assert_eq!(view["consultants"][2]["status"], "inactive");
+    assert_eq!(entity_view(&t, &user, 1).await["consultant_count"], 1);
+
+    // An ended link leaves the entity's list.
+    let link: i64 = one(&t, "SELECT id FROM consultant_links WHERE consultant_id = 1 AND person_id = 3 AND unlinked_at IS NULL");
+    assert_eq!(call(&t, "POST", &format!("/api/consultant-links/{link}/end"), Some(&crm), None).await.0, StatusCode::OK);
+    let view = entity_view(&t, &crm, 3).await;
+    assert_eq!((view["consultant_count"].as_i64(), linked(&view)), (Some(0), vec![]));
+
+    // The link is with the person, not the entity: after a transfer the person's consultants are
+    // listed under the new entity and no longer under the old one.
+    let title: i64 = one(&t, "SELECT id FROM job_titles WHERE name = 'مدير المشاريع'");
+    let (s, _, out) =
+        call(&t, "POST", "/api/persons/1/transfers", Some(&user), Some(json!({ "entity_id": 2, "job_title_id": title, "note": "" }))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let request: i64 = one(&t, "SELECT id FROM transfer_requests WHERE person_id = 1 AND status = 'pending'");
+    let (s, _, out) =
+        call(&t, "POST", &format!("/api/transfers/{request}/decide"), Some(&admin), Some(json!({ "approve": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(linked(&entity_view(&t, &crm, 1).await), [pair(a, sara)]);
+    let view = entity_view(&t, &crm, 2).await;
+    assert_eq!((view["consultant_count"].as_i64(), linked(&view)), (Some(1), vec![pair(a, ahmed), pair(b, ahmed)]));
+
+    // An archived person's consultants are not listed.
+    assert_eq!(call(&t, "POST", "/api/persons/2/archive", Some(&admin), None).await.0, StatusCode::OK);
+    let view = entity_view(&t, &crm, 1).await;
+    assert_eq!((view["consultant_count"].as_i64(), linked(&view)), (Some(0), vec![]));
+}
+
 // R1 - R6 -------------------------------------------------------------------------------------
 
 #[tokio::test]

@@ -321,7 +321,33 @@ async fn entity(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
             p
         })
         .collect();
-    Ok(Json(json!({ "entity": entity, "titles": titles, "persons": persons })))
+    // The consultants of an entity are those with an open link to a person who holds a position
+    // here now (a link is between a consultant and a person). As on the person page: everyone
+    // gets the number of active consultants, and the names leave the server only for the roles
+    // allowed to see them (business rule 3).
+    const LINKED_HERE: &str = "
+        FROM consultant_links l JOIN consultants k ON k.id = l.consultant_id
+        JOIN persons p ON p.id = l.person_id AND p.status = 'active'
+        JOIN positions pos ON pos.person_id = p.id AND pos.ended_on IS NULL AND pos.entity_id = ?1
+        JOIN job_titles jt ON jt.id = pos.job_title_id
+        LEFT JOIN users u ON u.id = l.linked_by
+        WHERE l.unlinked_at IS NULL";
+    let consultant_count: i64 =
+        c.query_row(&format!("SELECT count(DISTINCT k.id) {LINKED_HERE} AND k.status = 'active'"), [id], |r| r.get(0))?;
+    let mut out = json!({ "entity": entity, "titles": titles, "persons": persons, "consultant_count": consultant_count });
+    if user.can(Perm::ConsultantNames) {
+        out["consultants"] = json!(rows_json(
+            &c,
+            &format!(
+                "SELECT l.id AS link_id, k.id, k.name, k.contract_ref, k.status, l.linked_at, u.name AS linked_by,
+                        p.id AS person_id, CASE WHEN p.name_ar <> '' THEN p.name_ar ELSE p.name_en END AS person,
+                        CASE WHEN jt.is_other = 1 AND pos.title_other <> '' THEN pos.title_other ELSE jt.name END AS title
+                 {LINKED_HERE} ORDER BY k.status, k.name, person"
+            ),
+            [id],
+        )?);
+    }
+    Ok(Json(out))
 }
 
 async fn person(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {

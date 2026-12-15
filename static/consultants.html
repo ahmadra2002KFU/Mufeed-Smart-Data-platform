@@ -43,7 +43,7 @@
 <script src="app.js"></script>
 <script>
 renderHeader("consultants.html");
-const K_STATUS = { active: "نشط", inactive: "غير نشط (انتهى العقد)" };
+const K_STATUS = Object.fromEntries(Object.entries(CONSULTANT_STATUS).map(([status, [label]]) => [status, label]));
 let manage = false;
 
 const consultants = sheet("#consultants", {
