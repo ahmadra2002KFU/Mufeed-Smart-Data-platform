@@ -107,9 +107,9 @@ const LABELS = {
   },
   fields: {
     name_ar: "الاسم بالعربية", name_en: "الاسم بالإنجليزية", status: "الحالة", entity_id: "الجهة", job_title_id: "المسمى",
-    title_other: "المسمى (أخرى)", department: "الإدارة", started_on: "من", ended_on: "إلى", kind: "النوع", value: "القيمة",
+    title_other: "المسمى (أخرى)", department: "الإدارة", region_id: "المنطقة الإدارية", started_on: "من", ended_on: "إلى", kind: "النوع", value: "القيمة",
     valid_from: "ساري من", valid_to: "ساري إلى", body: "النص", to_entity_id: "الجهة الجديدة", to_job_title_id: "المسمى الجديد",
-    to_title_other: "المسمى (أخرى)", to_department: "الإدارة الجديدة", note: "ملاحظة", decision_note: "ملاحظة القرار",
+    to_title_other: "المسمى (أخرى)", to_department: "الإدارة الجديدة", to_region_id: "المنطقة الجديدة", note: "ملاحظة", decision_note: "ملاحظة القرار",
     decided_at: "تاريخ القرار", consultant_id: "المستشار", linked_at: "تاريخ الربط", unlinked_at: "انتهاء الربط",
   },
   status: {
@@ -182,6 +182,7 @@ function describeChange(entry, meta) {
     if (v === null || v === "" || v === undefined) return "—";
     if (k === "entity_id" || k === "to_entity_id") return meta?.entities.find((e) => e.id === v)?.name ?? String(v);
     if (k === "job_title_id" || k === "to_job_title_id") return meta?.titles.find((t) => t.id === v)?.name ?? String(v);
+    if (k === "region_id" || k === "to_region_id") return meta?.regions?.find((r) => r.id === v)?.name ?? String(v);
     // Consultant names only reach the pages of the roles allowed to see them (meta.consultants).
     if (k === "consultant_id") return meta?.consultants?.find((c) => c.id === v)?.name ?? `رقم ${v}`;
     if (k === "value" && after.kind === "mobile") return fmtMobile(v);
@@ -359,10 +360,10 @@ function msgCol(title, field, link) {
 // For msgCol: a duplicate row links to the record it repeats.
 const openExisting = (d) => (d.duplicate_of ? `<a href="person.html?id=${d.duplicate_of}" target="_blank">فتح السجل الموجود</a>` : "");
 
-// ---- picking sector, entity, department and title from lists (decisions #29, #30) --------
+// ---- picking sector, entity, department, region and title from lists (decisions #29, #30) --
 // Entry sheets (the grid, WhatsApp drafts, the approval queue) offer these as dropdowns, like
 // Excel's validation lists: ▾ marks the cell and one click opens its list (double click and
-// Enter too). The sector is picked from its list only. The entity list holds the row's sector
+// Enter too). The sector and the administrative region (CR-01) are picked from their lists only. The entity list holds the row's sector
 // only; a name that is not in it may be typed, and the server adds it as a new entity of the
 // row's sector (typed rows at once, Excel and WhatsApp rows on approval). The department list
 // holds the departments already used in the row's entity, and a new one may be typed. A title that
@@ -395,6 +396,7 @@ function entryChoices(meta) {
       const e = entityOf(row.entity);
       return e ? meta.departments.filter((d) => d.entity_id === e.id).map((d) => d.name) : [];
     },
+    region: () => meta.regions.map((r) => r.name),
     title: () => titles,
     // What else changes after a pick: the entity decides the sector, and a sector that is not the
     // entity's empties the entity. Returns { field: value } ({} when nothing changes).
@@ -411,13 +413,15 @@ function entryChoices(meta) {
 }
 
 // One entry column picked from a page's entryChoices (getChoices() gives them once loaded). The
-// rule lives here: the sector from its list only; entity, department and title may be typed.
+// rule lives here: the sector and the region from their lists only; entity, department and title
+// may be typed.
+const CLOSED_LISTS = ["sector", "region"];
 const PICK_EMPTY = {
   entity: "لا جهة بهذا الاسم في القطاع؛ اكتب اسمها كاملًا لإضافتها جهةً جديدة (مع اختيار القطاع)",
   department: "لا إدارات مسجلة لهذه الجهة؛ اكتب اسم الإدارة",
 };
 const entryCol = (getChoices, field, opts = {}) =>
-  pickCol((row) => getChoices()?.[field](row) ?? [], { freetext: field !== "sector", empty: PICK_EMPTY[field], ...opts });
+  pickCol((row) => getChoices()?.[field](row) ?? [], { freetext: !CLOSED_LISTS.includes(field), empty: PICK_EMPTY[field], ...opts });
 
 // Saves one corrected cell of a waiting entry or a WhatsApp draft, then what follows from it
 // (choices.follow: the entity's sector, or an emptied entity). Returns the server's last answer.

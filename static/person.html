@@ -26,7 +26,7 @@
     <h2>البيانات الحالية</h2>
     <div id="current"></div>
     <p class="muted" style="font-size:13px">تعديل الاسم والجوال والبريد من <a href="grid.html#existing">الجدول</a>؛ القيمة القديمة تُغلق ولا تُمسح.
-      الجهة والمسمى والإدارة تتغير بطلب نقل (أسفل الصفحة). عدد المستشارين يظهر للجميع، وأسماؤهم لفريق CRM والإدارة التنفيذية ومدير المنصة فقط.</p>
+      الجهة والمسمى والإدارة والمنطقة تتغير بطلب نقل (أسفل الصفحة). عدد المستشارين يظهر للجميع، وأسماؤهم لفريق CRM والإدارة التنفيذية ومدير المنصة فقط.</p>
   </div>
 
   <!-- Consultants field: only for the roles that see names (the server sends nothing to the others). -->
@@ -73,6 +73,7 @@
           <label>المسمى <select id="t-title"></select></label>
           <label id="t-other-wrap" hidden>المسمى (أخرى) <input id="t-other"></label>
           <label>الإدارة <input id="t-dept"></label>
+          <label>المنطقة الإدارية <select id="t-region"></select></label>
         </div>
         <label class="muted" style="display:block;margin-top:8px;font-size:13px">ملاحظة <textarea id="t-note" style="min-height:50px"></textarea></label>
         <div class="toolbar" style="margin-top:8px"><button id="t-send" class="primary">إرسال طلب النقل</button></div>
@@ -107,6 +108,7 @@ const current = sheet("#current", {
     { title: "القطاع", field: "sector", minWidth: 140 },
     { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 150 },
     { title: "الإدارة", field: "department", minWidth: 110 },
+    { title: "المنطقة الإدارية", field: "region", minWidth: 120 },
     { title: "المسمى", field: "title", minWidth: 130 },
     { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
@@ -127,6 +129,7 @@ const positions = sheet("#positions", {
     { title: "القطاع", field: "sector", minWidth: 130 },
     { title: "المسمى", field: "title_text", minWidth: 130 },
     { title: "الإدارة", field: "department", minWidth: 100 },
+    { title: "المنطقة الإدارية", field: "region", minWidth: 110 },
     { title: "من", field: "started_on", minWidth: 110 },
     { title: "إلى", field: "ended_on", minWidth: 110 },
   ],
@@ -162,6 +165,7 @@ const transfers = sheet("#transfers", {
     { title: "إلى الجهة", field: "to_entity", minWidth: 150 },
     { title: "المسمى", field: "to_title_text", minWidth: 130 },
     { title: "الإدارة", field: "to_department", minWidth: 100 },
+    { title: "المنطقة", field: "to_region", minWidth: 100 },
     { title: "ملاحظة", field: "note", minWidth: 120 },
     { title: "طلبه", field: "requested_by", minWidth: 110 },
     { title: "تاريخ الطلب", field: "requested_text", minWidth: 140 },
@@ -205,6 +209,7 @@ const log = sheet("#log", {
 });
 
 // ---- data ---------------------------------------------------------------------------------
+let currentRegion = "";
 async function load() {
   await me();
   meta = await loadMeta(true);
@@ -217,6 +222,10 @@ async function load() {
   // Archive and restore: platform admin only (the server refuses others too).
   $("#archive-btn").hidden = p.status !== "active" || !can("archive");
   $("#restore-btn").hidden = p.status !== "archived" || !can("archive");
+
+  // The transfer form starts from the current region (a transfer may keep it or change it).
+  currentRegion = d.current?.region_id ?? "";
+  if ($("#t-region").options.length) $("#t-region").value = currentRegion;
 
   if (d.consultants) current.showColumn("consultant_names");
   await current.replaceData([{
@@ -330,6 +339,9 @@ function fillTransferForm() {
   $("#t-title").innerHTML = meta.titles.filter((t) => t.active).map((t) => `<option value="${t.id}" data-other="${t.is_other}">${esc(t.name)}</option>`).join("");
   $("#t-title").onchange = () => { $("#t-other-wrap").hidden = $("#t-title").selectedOptions[0]?.dataset.other !== "1"; };
   $("#t-title").onchange();
+  $("#t-region").innerHTML = `<option value="">— بلا منطقة —</option>`
+    + meta.regions.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+  $("#t-region").value = currentRegion;
 }
 
 $("#memo-add").onclick = async () => {
@@ -346,6 +358,7 @@ $("#t-send").onclick = async () => {
     await api("POST", `/api/persons/${id}/transfers`, {
       entity_id: Number($("#t-entity").value), job_title_id: Number($("#t-title").value),
       title_other: $("#t-other").value, department: $("#t-dept").value, note: $("#t-note").value,
+      region_id: $("#t-region").value ? Number($("#t-region").value) : null,
     });
     toast("أُرسل طلب النقل؛ ينتظر الاعتماد");
     load();

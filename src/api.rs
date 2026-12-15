@@ -161,6 +161,8 @@ async fn meta(user: User, State(db): State<Db>) -> Res {
                      WHERE p.entity_id = e.id AND p.ended_on IS NULL AND pe.status = 'active') AS persons
              FROM entities e ORDER BY e.name", [])?,
         "titles": rows_json(&c, "SELECT id, name, sort_order, is_other, active FROM job_titles ORDER BY is_other, sort_order, name", [])?,
+        // The administrative regions (CR-01): a closed list, matched on the name or another name.
+        "regions": rows_json(&c, "SELECT id, name, aliases, sort_order FROM regions ORDER BY sort_order", [])?,
         // The departments already written for each entity: the choices offered when entering a
         // person (a new one may still be typed; there is no list of departments to manage).
         "departments": rows_json(&c,
@@ -224,7 +226,7 @@ async fn home(user: User, State(db): State<Db>) -> Res {
 /// Current row of a person as shown in the grid and in search results.
 const PERSON_ROW: &str = "
     SELECT p.id, p.name_ar, p.name_en, p.status, s.id AS sector_id, s.name AS sector, e.id AS entity_id, e.name AS entity,
-           pos.department, jt.name AS job_title, pos.title_other,
+           pos.department, pos.region_id, rg.name AS region, jt.name AS job_title, pos.title_other,
            CASE WHEN jt.is_other = 1 AND pos.title_other <> '' THEN pos.title_other ELSE jt.name END AS title,
            (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'mobile' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS mobile,
            (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'email' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS email,
@@ -233,7 +235,8 @@ const PERSON_ROW: &str = "
     LEFT JOIN positions pos ON pos.person_id = p.id AND pos.ended_on IS NULL
     LEFT JOIN entities e ON e.id = pos.entity_id
     LEFT JOIN sectors s ON s.id = e.sector_id
-    LEFT JOIN job_titles jt ON jt.id = pos.job_title_id";
+    LEFT JOIN job_titles jt ON jt.id = pos.job_title_id
+    LEFT JOIN regions rg ON rg.id = pos.region_id";
 
 async fn grid(user: User, State(db): State<Db>) -> Res {
     user.need(Perm::Browse)?;
@@ -247,7 +250,7 @@ struct SearchQ {
     q: String,
 }
 
-/// Search by name, entity (or alias), department, title, mobile or email. Every word must match.
+/// Search by name, entity (or alias), department, region, title, mobile or email. Every word must match.
 async fn search(user: User, State(db): State<Db>, Query(q): Query<SearchQ>) -> Res {
     user.need(Perm::Browse)?;
     let tokens = text::search_tokens(&q.q);
@@ -258,7 +261,7 @@ async fn search(user: User, State(db): State<Db>, Query(q): Query<SearchQ>) -> R
         "SELECT * FROM (
            SELECT r.*, normalize_ar(r.name_ar || ' ' || r.name_en || ' ' || coalesce(r.entity, '') || ' ' ||
                   coalesce((SELECT aliases FROM entities WHERE id = r.entity_id), '') || ' ' || coalesce(r.department, '') || ' ' ||
-                  coalesce(r.job_title, '') || ' ' || coalesce(r.title_other, '') || ' ' ||
+                  coalesce(r.region, '') || ' ' || coalesce(r.job_title, '') || ' ' || coalesce(r.title_other, '') || ' ' ||
                   coalesce((SELECT group_concat(value, ' ') FROM contacts c WHERE c.person_id = r.id), '')) AS hay
            FROM ({PERSON_ROW} WHERE p.status = 'active') r
          ) WHERE 1"
@@ -339,10 +342,10 @@ async fn person(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
     )?;
     let positions = rows_json(
         &c,
-        "SELECT pos.id, pos.department, pos.title_other, pos.started_on, pos.ended_on,
+        "SELECT pos.id, pos.department, rg.name AS region, pos.title_other, pos.started_on, pos.ended_on,
                 e.id AS entity_id, e.name AS entity, s.name AS sector, jt.name AS job_title, jt.is_other
          FROM positions pos JOIN entities e ON e.id = pos.entity_id JOIN sectors s ON s.id = e.sector_id
-         JOIN job_titles jt ON jt.id = pos.job_title_id
+         JOIN job_titles jt ON jt.id = pos.job_title_id LEFT JOIN regions rg ON rg.id = pos.region_id
          WHERE pos.person_id = ?1 ORDER BY pos.ended_on IS NOT NULL, pos.id DESC",
         [id],
     )?;
@@ -374,9 +377,10 @@ async fn person(user: User, State(db): State<Db>, Path(id): Path<i64>) -> Res {
     )?;
     let transfers = rows_json(
         &c,
-        "SELECT t.id, t.status, t.note, t.to_department, t.to_title_other, t.requested_at, t.decided_at, t.decision_note,
-                e.name AS to_entity, jt.name AS to_title, ru.name AS requested_by, du.name AS decided_by
+        "SELECT t.id, t.status, t.note, t.to_department, rt.name AS to_region, t.to_title_other, t.requested_at, t.decided_at,
+                t.decision_note, e.name AS to_entity, jt.name AS to_title, ru.name AS requested_by, du.name AS decided_by
          FROM transfer_requests t JOIN entities e ON e.id = t.to_entity_id JOIN job_titles jt ON jt.id = t.to_job_title_id
+         LEFT JOIN regions rt ON rt.id = t.to_region_id
          LEFT JOIN users ru ON ru.id = t.requested_by LEFT JOIN users du ON du.id = t.decided_by
          WHERE t.person_id = ?1 ORDER BY t.id DESC",
         [id],
@@ -417,13 +421,14 @@ async fn list_transfers(user: User, State(db): State<Db>) -> Res {
     let c = lock(&db);
     Ok(Json(json!(rows_json(
         &c,
-        "SELECT t.id, t.status, t.note, t.to_department, t.to_title_other, t.requested_at, t.decided_at, t.decision_note,
-                p.id AS person_id, CASE WHEN p.name_ar <> '' THEN p.name_ar ELSE p.name_en END AS person,
+        "SELECT t.id, t.status, t.note, t.to_department, rt.name AS to_region, t.to_title_other, t.requested_at, t.decided_at,
+                t.decision_note, p.id AS person_id, CASE WHEN p.name_ar <> '' THEN p.name_ar ELSE p.name_en END AS person,
                 fe.name AS from_entity, e.name AS to_entity, jt.name AS to_title,
                 ru.name AS requested_by, du.name AS decided_by
          FROM transfer_requests t JOIN persons p ON p.id = t.person_id
          JOIN entities e ON e.id = t.to_entity_id JOIN job_titles jt ON jt.id = t.to_job_title_id
          LEFT JOIN positions fp ON fp.id = t.from_position_id LEFT JOIN entities fe ON fe.id = fp.entity_id
+         LEFT JOIN regions rt ON rt.id = t.to_region_id
          LEFT JOIN users ru ON ru.id = t.requested_by LEFT JOIN users du ON du.id = t.decided_by
          ORDER BY t.status <> 'pending', t.id DESC LIMIT 300",
         [],
@@ -471,7 +476,7 @@ async fn list_entries(user: User, State(db): State<Db>) -> Res {
     let c = lock(&db);
     let mut list = rows_json(
         &c,
-        "SELECT en.id, en.source, en.line, en.name_ar, en.name_en, en.sector, en.entity, en.department, en.title,
+        "SELECT en.id, en.source, en.line, en.name_ar, en.name_en, en.sector, en.entity, en.department, en.region, en.title,
                 en.mobile, en.email, en.note, en.status, en.submitted_at, en.decided_at, en.decision_note, en.person_id,
                 en.submitted_by AS submitted_by_id, su.name AS submitted_by, du.name AS decided_by,
                 EXISTS (SELECT 1 FROM whatsapp_messages w WHERE w.entry_id = en.id AND w.photo IS NOT NULL) AS has_photo
@@ -779,8 +784,9 @@ fn person_status(c: &Connection, id: i64) -> Result<String, ApiError> {
     c.query_row("SELECT status FROM persons WHERE id = ?1", [id], |r| r.get(0)).optional()?.ok_or_else(not_found)
 }
 
-/// Edits basic fields from the grid. Position fields (entity, title, department) are changed only
-/// through a transfer request, so the position history stays correct.
+/// Edits basic fields from the grid. Position fields (entity, title, department, region) are changed
+/// only through a transfer request, so the position history stays correct. A region not recorded
+/// yet (people saved before CR-01) may be filled in here: that adds a missing value, it moves nobody.
 /// A changed mobile or email closes the old value (kept in history) and opens the new one.
 async fn patch_person(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
     user.need(Perm::AddContact)?;
@@ -833,6 +839,22 @@ async fn patch_person(user: User, State(db): State<Db>, Path(id): Path<i64>, Jso
                         params![id, kind, v, actor],
                     )?;
                 }
+            }
+            "region" => {
+                let open: Option<(i64, Option<i64>)> = tx
+                    .query_row("SELECT id, region_id FROM positions WHERE person_id = ?1 AND ended_on IS NULL", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?;
+                let Some((position, current)) = open else { return Err(bad("لا منصب حاليًا لهذا الشخص")) };
+                let new = rows::find_region(tx, &raw)?;
+                if new == current {
+                    return Ok(());
+                }
+                if current.is_some() {
+                    return Err(bad("لتغيير المنطقة استخدم «طلب نقل» من صفحة الشخص؛ تُكتب هنا المنطقة غير المسجلة فقط"));
+                }
+                tx.execute("UPDATE positions SET region_id = ?1 WHERE id = ?2", params![new, position])?;
             }
             "entity" | "title" | "department" | "sector" => {
                 return Err(bad("لتغيير الجهة أو المسمى أو الإدارة استخدم «طلب نقل» من صفحة الشخص"));
@@ -901,6 +923,9 @@ struct TransferBody {
     title_other: String,
     #[serde(default)]
     department: String,
+    /// The region of the new position (optional).
+    #[serde(default)]
+    region_id: Option<i64>,
     #[serde(default)]
     note: String,
 }
@@ -926,15 +951,21 @@ async fn request_transfer(user: User, State(db): State<Db>, Path(id): Path<i64>,
             return Err(bad("الجهة الجديدة غير موجودة"));
         }
         let Some(is_other) = is_other else { return Err(bad("المسمى غير موجود")) };
+        if let Some(r) = b.region_id {
+            let known: bool = tx.query_row("SELECT count(*) > 0 FROM regions WHERE id = ?1", [r], |row| row.get(0))?;
+            if !known {
+                return Err(bad("المنطقة غير موجودة"));
+            }
+        }
         let title_other = if is_other { text::clean(&b.title_other) } else { String::new() };
         let from: Option<i64> = tx
             .query_row("SELECT id FROM positions WHERE person_id = ?1 AND ended_on IS NULL", [id], |r| r.get(0))
             .optional()?;
         tx.execute(
             "INSERT INTO transfer_requests (person_id, from_position_id, to_entity_id, to_job_title_id, to_title_other,
-                                            to_department, note, requested_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, from, b.entity_id, b.job_title_id, title_other, text::clean(&b.department), b.note.trim(), actor],
+                                            to_department, to_region_id, note, requested_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, from, b.entity_id, b.job_title_id, title_other, text::clean(&b.department), b.region_id, b.note.trim(), actor],
         )?;
         Ok(())
     })?;
@@ -954,12 +985,13 @@ async fn decide_transfer(user: User, State(db): State<Db>, Path(id): Path<i64>, 
     user.need(Perm::Approve)?;
     let mut c = lock(&db);
     write(&mut c, Some(user.id), "transfer", |tx, actor| {
-        let (person, entity, title, title_other, department, status): (i64, i64, i64, String, String, String) = tx
+        type Request = (i64, i64, i64, String, String, Option<i64>, String);
+        let (person, entity, title, title_other, department, region, status): Request = tx
             .query_row(
-                "SELECT person_id, to_entity_id, to_job_title_id, to_title_other, to_department, status
+                "SELECT person_id, to_entity_id, to_job_title_id, to_title_other, to_department, to_region_id, status
                  FROM transfer_requests WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?
             .ok_or_else(not_found)?;
@@ -969,9 +1001,9 @@ async fn decide_transfer(user: User, State(db): State<Db>, Path(id): Path<i64>, 
         if b.approve {
             tx.execute("UPDATE positions SET ended_on = date('now') WHERE person_id = ?1 AND ended_on IS NULL", [person])?;
             tx.execute(
-                "INSERT INTO positions (person_id, entity_id, job_title_id, title_other, department, created_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![person, entity, title, title_other, department, actor],
+                "INSERT INTO positions (person_id, entity_id, job_title_id, title_other, department, region_id, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![person, entity, title, title_other, department, region, actor],
             )?;
         }
         tx.execute(

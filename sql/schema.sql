@@ -75,6 +75,16 @@ CREATE TABLE IF NOT EXISTS entities (
 );
 CREATE INDEX IF NOT EXISTS entities_sector ON entities(sector_id);
 
+-- The administrative regions of the Kingdom (change request CR-01, 2026-12-14). A closed list:
+-- an entry is matched on the name or one of its other names (aliases, separated like those of
+-- entities), after normalisation.
+CREATE TABLE IF NOT EXISTS regions (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    aliases    TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL
+);
+
 -- One fixed list of job titles shared by every entity. Exactly one row is the "أخرى" (other) row.
 CREATE TABLE IF NOT EXISTS job_titles (
     id         INTEGER PRIMARY KEY,
@@ -98,7 +108,8 @@ CREATE TABLE IF NOT EXISTS persons (
 );
 
 -- A person's job at an entity. A transfer closes the open row (ended_on) and opens a new one.
--- department (الإدارة) lives here because it changes with a transfer.
+-- department (الإدارة) and region (المنطقة الإدارية, optional) live here because they change with
+-- a transfer. region_id is added to older databases by src/db.rs.
 CREATE TABLE IF NOT EXISTS positions (
     id           INTEGER PRIMARY KEY,
     person_id    INTEGER NOT NULL REFERENCES persons(id),
@@ -106,6 +117,7 @@ CREATE TABLE IF NOT EXISTS positions (
     job_title_id INTEGER NOT NULL REFERENCES job_titles(id),
     title_other  TEXT NOT NULL DEFAULT '',  -- free text when the title is "أخرى"
     department   TEXT NOT NULL DEFAULT '',
+    region_id    INTEGER REFERENCES regions(id),
     started_on   TEXT NOT NULL DEFAULT (date('now')),
     ended_on     TEXT,
     created_by   INTEGER REFERENCES users(id),
@@ -146,6 +158,7 @@ CREATE TABLE IF NOT EXISTS transfer_requests (
     to_job_title_id  INTEGER NOT NULL REFERENCES job_titles(id),
     to_title_other   TEXT NOT NULL DEFAULT '',
     to_department    TEXT NOT NULL DEFAULT '',
+    to_region_id     INTEGER REFERENCES regions(id),  -- added to older databases by src/db.rs
     note             TEXT NOT NULL DEFAULT '',
     requested_by     INTEGER REFERENCES users(id),
     requested_at     TEXT NOT NULL DEFAULT (datetime('now')),
@@ -195,6 +208,7 @@ CREATE TABLE IF NOT EXISTS entries (
     sector        TEXT NOT NULL DEFAULT '',
     entity        TEXT NOT NULL DEFAULT '',
     department    TEXT NOT NULL DEFAULT '',
+    region        TEXT NOT NULL DEFAULT '',
     title         TEXT NOT NULL DEFAULT '',
     mobile        TEXT NOT NULL DEFAULT '',
     email         TEXT NOT NULL DEFAULT '',
@@ -263,6 +277,23 @@ INSERT OR IGNORE INTO sectors (id, name, sort_order) VALUES
     (13, 'التجارة والتجزئة', 13),
     (14, 'الخدمات المهنية والتجارية والمساندة', 14),
     (15, 'الخدمات المجتمعية والدينية وغير الربحية', 15);
+
+-- The 13 administrative regions, in their official order. The other names are the official
+-- "منطقة ..." form, common short forms and the English names, so a file in either language matches.
+INSERT OR IGNORE INTO regions (id, name, aliases, sort_order) VALUES
+    (1,  'الرياض',          'منطقة الرياض، Riyadh، Riyadh Region', 1),
+    (2,  'مكة المكرمة',     'منطقة مكة المكرمة، مكة، Makkah، Mecca، Makkah Region', 2),
+    (3,  'المدينة المنورة', 'منطقة المدينة المنورة، المدينة، Madinah، Medina، Al Madinah', 3),
+    (4,  'القصيم',          'منطقة القصيم، Qassim، Al Qassim', 4),
+    (5,  'المنطقة الشرقية', 'الشرقية، Eastern Province، Eastern Region', 5),
+    (6,  'عسير',            'منطقة عسير، Asir، Aseer', 6),
+    (7,  'تبوك',            'منطقة تبوك، Tabuk', 7),
+    (8,  'حائل',            'منطقة حائل، Hail، Ha''il', 8),
+    (9,  'الحدود الشمالية', 'منطقة الحدود الشمالية، Northern Borders', 9),
+    (10, 'جازان',           'منطقة جازان، جيزان، Jazan، Jizan', 10),
+    (11, 'نجران',           'منطقة نجران، Najran', 11),
+    (12, 'الباحة',          'منطقة الباحة، Al Baha، Baha', 12),
+    (13, 'الجوف',           'منطقة الجوف، Al Jouf، Jouf', 13);
 
 -- The "other" job title must always exist; the real 4-5 titles are added from the admin page.
 INSERT OR IGNORE INTO job_titles (name, sort_order, is_other) VALUES ('أخرى', 99, 1);

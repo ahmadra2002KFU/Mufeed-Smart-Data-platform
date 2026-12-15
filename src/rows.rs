@@ -24,6 +24,7 @@ const HEADERS: &[(&str, &[&str])] = &[
     ("sector", &["القطاع", "sector"]),
     ("entity", &["الجهة", "اسم الجهة", "الجهة/الشركة", "المنشأة", "الشركة", "الجهة الحكومية", "entity", "organization", "organisation", "company"]),
     ("department", &["الإدارة", "القسم", "الإدارة/القسم", "department"]),
+    ("region", &["المنطقة الإدارية", "المنطقة", "region", "administrative region", "province"]),
     ("title", &["المسمى الوظيفي", "المسمى", "المنصب", "الوظيفة", "job title", "title", "position"]),
     ("mobile", &["الجوال", "رقم الجوال", "الهاتف", "رقم الهاتف", "رقم التواصل", "mobile", "phone", "mobile number", "phone number"]),
     ("email", &["البريد الإلكتروني", "البريد", "الإيميل", "email", "e-mail", "mail"]),
@@ -31,7 +32,7 @@ const HEADERS: &[(&str, &[&str])] = &[
 ];
 
 /// Fields written to the template and the export, in column order.
-const TEMPLATE_FIELDS: &[&str] = &["name_ar", "name_en", "sector", "entity", "department", "title", "mobile", "email", "note"];
+const TEMPLATE_FIELDS: &[&str] = &["name_ar", "name_en", "sector", "entity", "department", "region", "title", "mobile", "email", "note"];
 
 const CONTACTS_SHEET: &str = "جهات التواصل";
 const LISTS_SHEET: &str = "القوائم";
@@ -46,6 +47,7 @@ pub struct InRow {
     pub sector: String,
     pub entity: String,
     pub department: String,
+    pub region: String,
     pub title: String,
     pub mobile: String,
     pub email: String,
@@ -56,7 +58,7 @@ pub struct InRow {
 }
 
 /// The fields of a row as typed, in the order of the entries table.
-pub const ROW_FIELDS: &[&str] = &["name_ar", "name_en", "sector", "entity", "department", "title", "mobile", "email", "note"];
+pub const ROW_FIELDS: &[&str] = &["name_ar", "name_en", "sector", "entity", "department", "region", "title", "mobile", "email", "note"];
 
 impl InRow {
     fn display_name(&self) -> String {
@@ -75,6 +77,7 @@ impl InRow {
             "sector" => &mut self.sector,
             "entity" => &mut self.entity,
             "department" => &mut self.department,
+            "region" => &mut self.region,
             "title" => &mut self.title,
             "mobile" => &mut self.mobile,
             "email" => &mut self.email,
@@ -86,9 +89,20 @@ impl InRow {
         }
     }
     fn is_empty(&self) -> bool {
-        [&self.name_ar, &self.name_en, &self.sector, &self.entity, &self.department, &self.title, &self.mobile, &self.email, &self.note]
-            .iter()
-            .all(|v| v.trim().is_empty())
+        [
+            &self.name_ar,
+            &self.name_en,
+            &self.sector,
+            &self.entity,
+            &self.department,
+            &self.region,
+            &self.title,
+            &self.mobile,
+            &self.email,
+            &self.note,
+        ]
+        .iter()
+        .all(|v| v.trim().is_empty())
     }
 }
 
@@ -111,6 +125,7 @@ enum EntityRef {
 
 struct Plan {
     entity: EntityRef,
+    region_id: Option<i64>,
     title_id: i64,
     title_other: String,
     mobile: Option<String>,
@@ -123,6 +138,7 @@ struct Lookups {
     sector_names: HashMap<i64, String>,
     titles: HashMap<String, i64>, // normalised title -> id (active titles)
     other_title: i64,
+    regions: HashMap<String, i64>, // normalised region name or other name -> region id
     /// "kind:value" -> (entry id, name) for the mobiles and emails of waiting entries.
     waiting: HashMap<String, (i64, String)>,
 }
@@ -174,7 +190,36 @@ fn load_lookups(conn: &Connection) -> Result<Lookups, ApiError> {
             }
         }
     }
-    Ok(Lookups { entities, sectors, sector_names, titles, other_title, waiting })
+    let regions = region_keys(conn)?;
+    Ok(Lookups { entities, sectors, sector_names, titles, other_title, regions, waiting })
+}
+
+/// Every administrative region by its normalised name and other names (CR-01).
+fn region_keys(conn: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, name, aliases FROM regions")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, name, aliases): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        for k in std::iter::once(name.as_str()).chain(text::split_aliases(&aliases)).map(normalize) {
+            out.insert(k, id);
+        }
+    }
+    Ok(out)
+}
+
+fn unknown_region(text: &str) -> String {
+    format!("المنطقة «{text}» ليست من المناطق الإدارية؛ اخترها من القائمة")
+}
+
+/// The region typed or picked for a person: None when empty, an error when it is not one of the
+/// administrative regions.
+pub fn find_region(conn: &Connection, value: &str) -> Result<Option<i64>, ApiError> {
+    let value = text::clean(value);
+    if value.is_empty() {
+        return Ok(None);
+    }
+    region_keys(conn)?.get(&normalize(&value)).copied().map(Some).ok_or_else(|| bad(unknown_region(&value)))
 }
 
 fn open_contact_owner(conn: &Connection, kind: &str, value: &str) -> rusqlite::Result<Option<(i64, String, String)>> {
@@ -267,6 +312,13 @@ fn check_with_plans(conn: &Connection, rows: &[InRow]) -> Result<(Vec<Checked>, 
             }
         }
 
+        // Region (optional): one of the administrative regions only.
+        let region_text = text::clean(&row.region);
+        let region_id = if region_text.is_empty() { None } else { lk.regions.get(&normalize(&region_text)).copied() };
+        if !region_text.is_empty() && region_id.is_none() {
+            errors.push(unknown_region(&region_text));
+        }
+
         // Job title: unknown titles go under "أخرى" with the text kept.
         let title_text = text::clean(&row.title);
         let mut title = None;
@@ -335,6 +387,7 @@ fn check_with_plans(conn: &Connection, rows: &[InRow]) -> Result<(Vec<Checked>, 
         let plan = match (status, entity, title) {
             ("ready", Some(entity), Some((title_id, title_other))) => Some(Plan {
                 entity,
+                region_id,
                 title_id,
                 title_other,
                 mobile: contacts[0].1.take(),
@@ -386,9 +439,9 @@ pub fn commit(tx: &Transaction, actor: Option<i64>, rows: &[InRow]) -> Result<Ve
         )?;
         let person_id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO positions (person_id, entity_id, job_title_id, title_other, department, created_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![person_id, entity_id, plan.title_id, plan.title_other, text::clean(&row.department), actor],
+            "INSERT INTO positions (person_id, entity_id, job_title_id, title_other, department, region_id, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![person_id, entity_id, plan.title_id, plan.title_other, text::clean(&row.department), plan.region_id, actor],
         )?;
         for (kind, value) in [("mobile", plan.mobile), ("email", plan.email)] {
             if let Some(value) = value {
@@ -426,8 +479,8 @@ pub fn submit(tx: &Transaction, actor: Option<i64>, source: &str, rows: &[InRow]
 
 fn insert_entry(tx: &Transaction, source: &str, r: &InRow, actor: Option<i64>, status: &str) -> rusqlite::Result<i64> {
     tx.execute(
-        "INSERT INTO entries (source, line, name_ar, name_en, sector, entity, department, title, mobile, email, note, submitted_by, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO entries (source, line, name_ar, name_en, sector, entity, department, region, title, mobile, email, note, submitted_by, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             source,
             r.line,
@@ -436,6 +489,7 @@ fn insert_entry(tx: &Transaction, source: &str, r: &InRow, actor: Option<i64>, s
             text::clean(&r.sector),
             text::clean(&r.entity),
             text::clean(&r.department),
+            text::clean(&r.region),
             text::clean(&r.title),
             r.mobile.trim(),
             r.email.trim(),
@@ -504,7 +558,7 @@ pub fn cancel_entry(tx: &Transaction, id: i64, user_id: i64) -> Result<(), ApiEr
 fn entry_row(conn: &Connection, id: i64) -> Result<Option<(InRow, String, Option<i64>)>, ApiError> {
     Ok(conn
         .query_row(
-            "SELECT line, name_ar, name_en, sector, entity, department, title, mobile, email, note, status, submitted_by
+            "SELECT line, name_ar, name_en, sector, entity, department, region, title, mobile, email, note, status, submitted_by
              FROM entries WHERE id = ?1",
             [id],
             |r| {
@@ -516,13 +570,14 @@ fn entry_row(conn: &Connection, id: i64) -> Result<Option<(InRow, String, Option
                     sector: r.get(3)?,
                     entity: r.get(4)?,
                     department: r.get(5)?,
-                    title: r.get(6)?,
-                    mobile: r.get(7)?,
-                    email: r.get(8)?,
-                    note: r.get(9)?,
+                    region: r.get(6)?,
+                    title: r.get(7)?,
+                    mobile: r.get(8)?,
+                    email: r.get(9)?,
+                    note: r.get(10)?,
                     entry_id: Some(id),
                 };
-                Ok((row, r.get(10)?, r.get(11)?))
+                Ok((row, r.get(11)?, r.get(12)?))
             },
         )
         .optional()?)
@@ -738,9 +793,11 @@ fn build_workbook(conn: &Connection, with_data: bool) -> Result<Vec<u8>, BuildEr
     let sectors = one_col("SELECT name FROM sectors ORDER BY sort_order")?;
     let entities = one_col("SELECT name FROM entities WHERE status = 'active' ORDER BY name")?;
     let titles = one_col("SELECT name FROM job_titles WHERE active = 1 ORDER BY is_other, sort_order, name")?;
+    let regions = one_col("SELECT name FROM regions ORDER BY sort_order")?;
     let mut lists = Worksheet::new();
     lists.set_name(LISTS_SHEET)?.set_right_to_left(true);
-    for (c, (title, values)) in [("القطاعات", &sectors), ("الجهات", &entities), ("المسميات الوظيفية", &titles)].iter().enumerate() {
+    let list_columns = [("القطاعات", &sectors), ("الجهات", &entities), ("المسميات الوظيفية", &titles), ("المناطق الإدارية", &regions)];
+    for (c, (title, values)) in list_columns.iter().enumerate() {
         lists.write_string_with_format(0, c as u16, *title, &header_fmt)?;
         lists.set_column_width(c as u16, 40)?;
         for (r, v) in values.iter().enumerate() {
@@ -759,11 +816,13 @@ fn build_workbook(conn: &Connection, with_data: bool) -> Result<Vec<u8>, BuildEr
     ws.set_freeze_panes(1, 0)?;
 
     // Dropdowns. The entity list only warns, so a new entity can still be typed (with its sector).
+    // Sector and region are closed lists.
     let last_row = 5000;
     for (field, list_col, values, style) in [
         ("sector", "A", &sectors, DataValidationErrorStyle::Stop),
         ("entity", "B", &entities, DataValidationErrorStyle::Information),
         ("title", "C", &titles, DataValidationErrorStyle::Information),
+        ("region", "D", &regions, DataValidationErrorStyle::Stop),
     ] {
         if values.is_empty() {
             continue;
@@ -776,7 +835,7 @@ fn build_workbook(conn: &Connection, with_data: bool) -> Result<Vec<u8>, BuildEr
     if with_data {
         let data = rows_json(
             conn,
-            "SELECT p.name_ar, p.name_en, s.name AS sector, e.name AS entity, pos.department,
+            "SELECT p.name_ar, p.name_en, s.name AS sector, e.name AS entity, pos.department, rg.name AS region,
                     CASE WHEN jt.is_other = 1 AND pos.title_other <> '' THEN pos.title_other ELSE jt.name END AS title,
                     (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'mobile' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS mobile,
                     (SELECT value FROM contacts c WHERE c.person_id = p.id AND c.kind = 'email' AND c.valid_to IS NULL ORDER BY c.id DESC LIMIT 1) AS email
@@ -785,6 +844,7 @@ fn build_workbook(conn: &Connection, with_data: bool) -> Result<Vec<u8>, BuildEr
              LEFT JOIN entities e ON e.id = pos.entity_id
              LEFT JOIN sectors s ON s.id = e.sector_id
              LEFT JOIN job_titles jt ON jt.id = pos.job_title_id
+             LEFT JOIN regions rg ON rg.id = pos.region_id
              WHERE p.status = 'active' ORDER BY s.sort_order, e.name, p.name_ar",
             [],
         )?;
@@ -966,5 +1026,8 @@ mod tests {
         // the exported people already exist: those with a mobile or email are duplicates
         assert!(parsed.checked.iter().all(|r| r.status == "duplicate"), "{:#?}", parsed.checked);
         assert!(parsed.columns.iter().all(|col| col.field.is_some()));
+        // The region column (CR-01) goes out and comes back: 4 demo people have one.
+        assert_eq!(parsed.rows.iter().filter(|r| !r.region.is_empty()).count(), 4);
+        assert!(parsed.rows.iter().any(|r| r.region == "المنطقة الشرقية"));
     }
 }

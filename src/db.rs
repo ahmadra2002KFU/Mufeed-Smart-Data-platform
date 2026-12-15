@@ -32,7 +32,11 @@ const REBUILT_TABLES: &[&str] = &["entries"];
 /// `CREATE TABLE IF NOT EXISTS` in schema.sql never changes a table that already exists, so an
 /// older database gets these here, before the schema runs (its indexes may use them). A new
 /// database gets them from schema.sql. The definition must be valid for ALTER TABLE ADD COLUMN.
-const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("users", "email", "TEXT")];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("users", "email", "TEXT"),
+    ("positions", "region_id", "INTEGER REFERENCES regions(id)"),
+    ("transfer_requests", "to_region_id", "INTEGER REFERENCES regions(id)"),
+];
 
 pub fn open(path: &str, demo: bool) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;

@@ -282,3 +282,166 @@ async fn excel_rows_wait_for_the_platform_admin() {
     let waiting: i64 = one(&t, "SELECT count(*) FROM entries WHERE status = 'pending'");
     assert_eq!(waiting, 1, "only demo entry 1 still waits");
 }
+
+// G1-G7: administrative regions (change request CR-01) ------------------------------------------
+
+fn with_region(mut r: Value, region: &str) -> Value {
+    r["region"] = json!(region);
+    r
+}
+
+#[tokio::test]
+async fn regions_are_picked_saved_searched_and_moved_with_a_transfer() {
+    let t = setup();
+    let admin = sign_in(&t, ADMIN, PW).await;
+    let user = sign_in(&t, USER, PW).await;
+
+    // G1: the 13 regions, in their official order.
+    let (_, _, meta) = call(&t, "GET", "/api/meta", Some(&user), None).await;
+    let names: Vec<&str> = meta["regions"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 13, "{names:?}");
+    assert_eq!((names[0], names[4], names[12]), ("الرياض", "المنطقة الشرقية", "الجوف"));
+
+    // G2: a region matches its name, its official "منطقة ..." form or its English name; anything
+    // else is an error; no region is fine (the field is optional).
+    let rows = json!({ "rows": [
+        with_region(row("a", "منطقة رسمية", "", "جامعة تجريبية", "مدير المشاريع", "0500000201", ""), "منطقة الرياض"),
+        with_region(row("b", "اسم إنجليزي", "", "جامعة تجريبية", "مدير المشاريع", "0500000202", ""), "Eastern Province"),
+        with_region(row("c", "منطقة خطأ", "", "جامعة تجريبية", "مدير المشاريع", "0500000203", ""), "المنطقة الوسطى"),
+        row("d", "بلا منطقة", "", "جامعة تجريبية", "مدير المشاريع", "0500000204", ""),
+    ]});
+    let (_, _, checked) = call(&t, "POST", "/api/rows/check", Some(&user), Some(rows)).await;
+    assert_eq!(statuses(&checked), vec!["ready", "ready", "error", "ready"], "{checked}");
+    assert!(checked[2]["messages"].to_string().contains("ليست من المناطق الإدارية"), "{checked}");
+
+    // G3: a typed row is saved with its region; the grid and the search show it.
+    let typed = json!({ "rows": [
+        with_region(row("e", "موظف الشمال", "", "جامعة تجريبية", "مدير المشاريع", "0500000205", ""), "Tabuk"),
+    ]});
+    let (_, _, saved) = call(&t, "POST", "/api/rows/commit", Some(&user), Some(typed)).await;
+    assert_eq!(statuses(&saved), vec!["saved"], "{saved}");
+    let person = saved[0]["person_id"].as_i64().unwrap();
+    let region: i64 = one(&t, &format!("SELECT region_id FROM positions WHERE person_id = {person}"));
+    assert_eq!(region, 7);
+    let (_, _, grid) = call(&t, "GET", "/api/grid", Some(&user), None).await;
+    let shown = grid.as_array().unwrap().iter().find(|p| p["id"] == person).unwrap();
+    assert_eq!(shown["region"], "تبوك");
+    // "تبوك" percent-encoded: found through the region, not the name.
+    assert!(search_names(&t, &user, "%D8%AA%D8%A8%D9%88%D9%83").await.contains("موظف الشمال"));
+
+    // G4: an Excel row keeps the region as typed until approval saves it on the position. Demo
+    // entry 1 names its region in the official form and is ready.
+    let (_, _, list) = call(&t, "GET", "/api/entries", Some(&admin), None).await;
+    let first = list.as_array().unwrap().iter().find(|e| e["id"] == 1).unwrap();
+    assert_eq!((first["region"].as_str(), first["check"]["status"].as_str()), (Some("منطقة مكة المكرمة"), Some("ready")), "{first}");
+    let excel = json!({ "source": "excel", "rows": [
+        with_region(row("f", "موظف الجنوب", "", "جامعة تجريبية", "مدير المشاريع", "0500000206", ""), "الجنوب"),
+    ]});
+    let (_, _, refused) = call(&t, "POST", "/api/rows/commit", Some(&user), Some(excel.clone())).await;
+    assert_eq!(statuses(&refused), vec!["error"], "an unknown region is not sent: {refused}");
+    let mut excel = excel;
+    excel["rows"][0]["region"] = json!("جيزان");
+    let (_, _, sent) = call(&t, "POST", "/api/rows/commit", Some(&user), Some(excel)).await;
+    assert_eq!(statuses(&sent), vec!["submitted"], "{sent}");
+    let entry = sent[0]["entry_id"].as_i64().unwrap();
+    let kept: String = one(&t, &format!("SELECT region FROM entries WHERE id = {entry}"));
+    assert_eq!(kept, "جيزان");
+    // The admin corrects it before deciding; an unknown region shows in the entry's check.
+    let fix = |v: &str| json!({ "field": "region", "value": v });
+    let (s, _, out) = call(&t, "PATCH", &format!("/api/entries/{entry}"), Some(&admin), Some(fix("الجنوب"))).await;
+    assert_eq!((s, out["check"]["status"].as_str()), (StatusCode::OK, Some("error")), "{out}");
+    let (s, _, out) = call(&t, "PATCH", &format!("/api/entries/{entry}"), Some(&admin), Some(fix("جازان"))).await;
+    assert_eq!((s, out["check"]["status"].as_str()), (StatusCode::OK, Some("ready")), "{out}");
+    let (s, _, out) =
+        call(&t, "POST", &format!("/api/entries/{entry}/decide"), Some(&admin), Some(json!({ "approve": true, "note": "" }))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let approved: i64 =
+        one(&t, &format!("SELECT pos.region_id FROM positions pos JOIN entries en ON en.person_id = pos.person_id WHERE en.id = {entry}"));
+    assert_eq!(approved, 10);
+
+    // G5: a region not recorded yet (demo person 5) is filled in from the grid; a recorded one
+    // changes only through a transfer request.
+    let patch = |v: &str| json!({ "field": "region", "value": v });
+    let (s, _, out) = call(&t, "PATCH", "/api/persons/5", Some(&user), Some(patch("الوسطى"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{out}");
+    let (s, _, filled) = call(&t, "PATCH", "/api/persons/5", Some(&user), Some(patch("حائل"))).await;
+    assert_eq!((s, filled["region"].as_str()), (StatusCode::OK, Some("حائل")), "{filled}");
+    let (s, _, out) = call(&t, "PATCH", "/api/persons/5", Some(&user), Some(patch("تبوك"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(out.to_string().contains("طلب نقل"), "{out}");
+    // The same region in another form changes nothing.
+    assert_eq!(call(&t, "PATCH", "/api/persons/5", Some(&user), Some(patch("منطقة حائل"))).await.0, StatusCode::OK);
+    let logged: i64 = one(
+        &t,
+        "SELECT count(*) FROM change_log WHERE table_name = 'positions' AND row_id = 5 AND action = 'update' AND source = 'grid' AND actor_id = 2",
+    );
+    assert_eq!(logged, 1);
+
+    // G6: a transfer carries the region of the new position; an unknown region is refused.
+    let title: i64 = one(&t, "SELECT id FROM job_titles WHERE name = 'مدير المشاريع'");
+    let body = |region: Value| json!({ "entity_id": 6, "job_title_id": title, "region_id": region, "note": "" });
+    assert_eq!(call(&t, "POST", "/api/persons/1/transfers", Some(&user), Some(body(json!(99)))).await.0, StatusCode::BAD_REQUEST);
+    let (s, _, out) = call(&t, "POST", "/api/persons/1/transfers", Some(&user), Some(body(json!(3)))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let request: i64 = one(&t, "SELECT id FROM transfer_requests WHERE person_id = 1 AND status = 'pending'");
+    let (_, _, list) = call(&t, "GET", "/api/transfers", Some(&admin), None).await;
+    let listed = list.as_array().unwrap().iter().find(|r| r["id"] == request).unwrap();
+    assert_eq!(listed["to_region"], "المدينة المنورة");
+    let (s, _, out) =
+        call(&t, "POST", &format!("/api/transfers/{request}/decide"), Some(&admin), Some(json!({ "approve": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    let (old, new): (i64, i64) = crate::db::lock(&t.db)
+        .query_row(
+            "SELECT (SELECT region_id FROM positions WHERE id = 1),
+                    (SELECT region_id FROM positions WHERE person_id = 1 AND ended_on IS NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((old, new), (1, 3), "the old position keeps its region");
+}
+
+/// G7: a database made before CR-01 opens with the new columns and keeps its rows.
+#[test]
+fn older_database_gets_the_region_columns() {
+    let path = std::env::temp_dir().join(format!("sd-regions-{}-{:?}.db", std::process::id(), std::thread::current().id()));
+    let path_text = path.to_string_lossy().to_string();
+    let cleanup = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_text}{suffix}"));
+        }
+    };
+    cleanup();
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE positions (
+                id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, job_title_id INTEGER NOT NULL,
+                title_other TEXT NOT NULL DEFAULT '', department TEXT NOT NULL DEFAULT '',
+                started_on TEXT NOT NULL DEFAULT (date('now')), ended_on TEXT, created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE transfer_requests (
+                id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, from_position_id INTEGER, to_entity_id INTEGER NOT NULL,
+                to_job_title_id INTEGER NOT NULL, to_title_other TEXT NOT NULL DEFAULT '', to_department TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '', requested_by INTEGER, requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+                status TEXT NOT NULL DEFAULT 'pending', decided_by INTEGER, decided_at TEXT, decision_note TEXT NOT NULL DEFAULT '');
+             INSERT INTO positions (id, person_id, entity_id, job_title_id, department) VALUES (1, 1, 1, 1, 'إدارة قديمة');
+             INSERT INTO transfer_requests (id, person_id, to_entity_id, to_job_title_id) VALUES (1, 1, 1, 1);",
+        )
+        .unwrap();
+    }
+    let c = crate::db::open(&path_text, false).unwrap();
+    let (department, region, to_region, regions): (String, Option<i64>, Option<i64>, i64) = c
+        .query_row(
+            "SELECT (SELECT department FROM positions WHERE id = 1), (SELECT region_id FROM positions WHERE id = 1),
+                    (SELECT to_region_id FROM transfer_requests WHERE id = 1), (SELECT count(*) FROM regions)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((department.as_str(), region, to_region, regions), ("إدارة قديمة", None, None, 13));
+    drop(c);
+    // Opening again changes nothing.
+    crate::db::open(&path_text, false).unwrap();
+    cleanup();
+}

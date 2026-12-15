@@ -36,14 +36,15 @@ INSERT OR IGNORE INTO persons (id, name_ar, name_en, created_by) VALUES
     (4, 'نورة النموذج', 'Noura Sample', 1),
     (5, 'فهد التجربة', '', 1);
 
-INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, created_by)
-SELECT 1, 1, 1, id, 'الإدارة العامة لتقنية المعلومات', 1 FROM job_titles WHERE name = 'مدير تقنية المعلومات';
-INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, created_by)
-SELECT 2, 2, 1, id, 'إدارة المشتريات', 1 FROM job_titles WHERE name = 'مدير المشتريات';
-INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, created_by)
-SELECT 3, 3, 3, id, '', 1 FROM job_titles WHERE name = 'الرئيس التنفيذي';
-INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, created_by)
-SELECT 4, 4, 4, id, 'مكتب إدارة المشاريع', 1 FROM job_titles WHERE name = 'مدير المشاريع';
+-- Regions (CR-01): four people have one; فهد التجربة has none yet (it can be filled in the grid).
+INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, region_id, created_by)
+SELECT 1, 1, 1, id, 'الإدارة العامة لتقنية المعلومات', 1, 1 FROM job_titles WHERE name = 'مدير تقنية المعلومات';
+INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, region_id, created_by)
+SELECT 2, 2, 1, id, 'إدارة المشتريات', 1, 1 FROM job_titles WHERE name = 'مدير المشتريات';
+INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, region_id, created_by)
+SELECT 3, 3, 3, id, '', 5, 1 FROM job_titles WHERE name = 'الرئيس التنفيذي';
+INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, department, region_id, created_by)
+SELECT 4, 4, 4, id, 'مكتب إدارة المشاريع', 2, 1 FROM job_titles WHERE name = 'مدير المشاريع';
 INSERT OR IGNORE INTO positions (id, person_id, entity_id, job_title_id, title_other, department, created_by)
 SELECT 5, 5, 5, id, 'مستشار التحول الرقمي', 'التحول الرقمي', 1 FROM job_titles WHERE is_other = 1;
 
@@ -72,6 +73,6 @@ INSERT OR IGNORE INTO consultant_links (id, consultant_id, person_id, linked_by)
 
 -- Two Excel rows sent by the test user, waiting for the platform admin (FR-06). The second one
 -- names an entity that does not exist yet: it is created only if the entry is approved.
-INSERT OR IGNORE INTO entries (id, source, line, name_ar, name_en, sector, entity, department, title, mobile, email, note, submitted_by) VALUES
-    (1, 'excel', 2, 'ريم المراجعة', 'Reem Review', '', 'جامعة تجريبية', 'عمادة التطوير', 'الرئيس التنفيذي', '0500000011', 'reem.review@example.com', '', 2),
-    (2, 'excel', 3, 'عمر المعلّق', '', 'الصحة والرعاية الاجتماعية', 'مركز صحي تجريبي', '', 'مدير المشاريع', '0500000012', '', 'من ملف Excel تجريبي', 2);
+INSERT OR IGNORE INTO entries (id, source, line, name_ar, name_en, sector, entity, department, region, title, mobile, email, note, submitted_by) VALUES
+    (1, 'excel', 2, 'ريم المراجعة', 'Reem Review', '', 'جامعة تجريبية', 'عمادة التطوير', 'منطقة مكة المكرمة', 'الرئيس التنفيذي', '0500000011', 'reem.review@example.com', '', 2),
+    (2, 'excel', 3, 'عمر المعلّق', '', 'الصحة والرعاية الاجتماعية', 'مركز صحي تجريبي', '', '', 'مدير المشاريع', '0500000012', '', 'من ملف Excel تجريبي', 2);

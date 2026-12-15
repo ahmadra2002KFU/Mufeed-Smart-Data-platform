@@ -14,7 +14,7 @@
 <main>
   <div class="hero">
     <h1>من نعرف في هذه الجهة؟</h1>
-    <p class="sub">ابحث بالاسم أو الجهة أو الإدارة أو المسمى أو الجوال أو البريد. كل كلمة تكتبها يجب أن تطابق.</p>
+    <p class="sub">ابحث بالاسم أو الجهة أو الإدارة أو المنطقة أو المسمى أو الجوال أو البريد. كل كلمة تكتبها يجب أن تطابق.</p>
     <input id="q" class="search" type="search" placeholder="مثال: محمد الطاقة، أو 0501234567" autofocus>
   </div>
 
@@ -63,6 +63,7 @@ const results = sheet("#results", {
     { title: "الجهة", field: "entity", formatter: linkCell((r) => `entity.html?id=${r.entity_id}`), minWidth: 160 },
     { title: "المسمى", field: "title", minWidth: 130 },
     { title: "الإدارة", field: "department", minWidth: 110 },
+    { title: "المنطقة الإدارية", field: "region", minWidth: 120 },
     { title: "الجوال", field: "mobile_display", formatter: ltrCell, minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", formatter: ltrCell, minWidth: 170 },
   ],

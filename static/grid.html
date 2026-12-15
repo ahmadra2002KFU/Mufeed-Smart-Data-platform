@@ -47,6 +47,7 @@
       الصفوف المكتوبة يدويًا تُحفظ مباشرة. صفوف ملف Excel أو الملصوقة من Excel تُرسل لاعتماد مدير المنصة، ولا تظهر في الدليل حتى تُعتمد
       (تابعها في «الإدخالات المرسلة للاعتماد»). القطاع يُختار من القائمة. الجهة تُختار من جهات القطاع، أو يُكتب اسم جهة جديدة
       فتُضاف إلى القطاع المختار (مع الحفظ، أو عند اعتماد صف Excel). الإدارة تُختار من إدارات الجهة المسجلة أو تُكتب.
+      المنطقة الإدارية اختيارية، وتُختار من مناطق المملكة الـ13 فقط.
       المسمى غير الموجود في القائمة يُسجَّل تحت «أخرى».
       التكرار يُكشف بالجوال أو البريد، والصف المكرر لا يُحفظ. القائمة محفوظة في هذا المتصفح حتى تحفظها أو تفرغها.
       «تنزيل Excel» فوق الجدول ينزّل الصفوف المعروضة مع نتيجة التحقق، لمراجعة غير المحفوظ منها.
@@ -59,7 +60,7 @@
       <a href="/api/export.xlsx"><button title="كل البيانات بأعمدة قالب الرفع وقوائمه">تنزيل الكل بصيغة قالب الرفع</button></a>
       <button id="reload">تحديث</button>
       <span class="grow"></span>
-      <span class="muted" style="font-size:13px">الخلايا الرمادية (القطاع، الجهة، الإدارة، المسمى) تتغير بطلب نقل من صفحة الشخص.</span>
+      <span class="muted" style="font-size:13px">الخلايا الرمادية (القطاع، الجهة، الإدارة، المنطقة، المسمى) تتغير بطلب نقل من صفحة الشخص. المنطقة الفارغة (▾) تُختار هنا.</span>
     </div>
     <div id="existing"></div>
   </section>
@@ -82,13 +83,13 @@
 <script>
 renderHeader("grid.html");
 
-const FIELDS = ["name_ar", "name_en", "sector", "entity", "department", "title", "mobile", "email", "note"];
+const FIELDS = ["name_ar", "name_en", "sector", "entity", "department", "region", "title", "mobile", "email", "note"];
 const STATUS = {
   ready: ["جاهز", "ok"], duplicate: ["مكرر", "warn"], error: ["خطأ", "bad"], unchecked: ["بحاجة لتحقق", ""],
 };
 let seq = Date.now();
 const newKey = () => "k" + seq++;
-// Sector, entity, department and title are picked from lists (entryChoices in app.js).
+// Sector, entity, department, region and title are picked from lists (entryChoices in app.js).
 let choices = null;
 
 async function loadLists() {
@@ -138,6 +139,7 @@ const staging = sheet("#staging", {
     { title: "القطاع", field: "sector", ...listCol("sector"), minWidth: 150 },
     { title: "الجهة", field: "entity", ...listCol("entity"), minWidth: 170 },
     { title: "الإدارة", field: "department", ...listCol("department"), minWidth: 120 },
+    { title: "المنطقة الإدارية", field: "region", ...listCol("region"), minWidth: 130 },
     { title: "المسمى الوظيفي", field: "title", ...listCol("title"), minWidth: 150 },
     { title: "الجوال", field: "mobile", editor: "input", minWidth: 120 },
     { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
@@ -269,6 +271,17 @@ $("#paste-add").onclick = async () => {
 
 // ---- existing data ----------------------------------------------------------------------
 const prepare = (r) => ({ ...r, mobile_display: fmtMobile(r.mobile) });
+// The region of a saved person changes through a transfer request, like the other position
+// fields; one not recorded yet (people saved before CR-01) is picked here (the server checks both).
+const regionPick = pickCol(() => choices?.region() ?? [], { editable: (cell) => !cell.getValue() });
+const regionFill = {
+  ...regionPick,
+  headerFilter: "list", headerFilterParams: { valuesLookup: true, clearable: true }, headerFilterFunc: "=",
+  formatter: (cell) => {
+    cell.getElement().classList.toggle("locked", !!cell.getValue());
+    return regionPick.formatter(cell);
+  },
+};
 const existing = sheet("#existing", {
   title: "البيانات الحالية",
   index: "id",
@@ -284,6 +297,7 @@ const existing = sheet("#existing", {
     },
     { title: "الجهة", field: "entity", cssClass: "locked", minWidth: 170 },
     { title: "الإدارة", field: "department", cssClass: "locked", minWidth: 120 },
+    { title: "المنطقة الإدارية", field: "region", ...regionFill, minWidth: 130 },
     { title: "المسمى", field: "title", cssClass: "locked", minWidth: 140 },
     { title: "الجوال", field: "mobile_display", editor: "input", minWidth: 120 },
     { title: "البريد الإلكتروني", field: "email", editor: "input", minWidth: 170 },
@@ -363,6 +377,7 @@ const sentSheet = sheet("#sent", {
     { title: "القطاع", field: "sector", ...draftList("sector"), minWidth: 130 },
     { title: "الجهة", field: "entity", ...draftList("entity"), minWidth: 150 },
     { title: "الإدارة", field: "department", ...draftList("department"), minWidth: 110 },
+    { title: "المنطقة الإدارية", field: "region", ...draftList("region"), minWidth: 120 },
     { title: "المسمى الوظيفي", field: "title", ...draftList("title"), minWidth: 130 },
     { title: "الجوال", field: "mobile", ...draftCell({ formatter: ltrCell }), minWidth: 115 },
     { title: "البريد الإلكتروني", field: "email", ...draftCell({ formatter: ltrCell }), minWidth: 160 },
