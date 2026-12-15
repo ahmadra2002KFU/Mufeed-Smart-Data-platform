@@ -13,10 +13,15 @@
 //!   BEVATEL_URL              Bevatel's chat address, e.g. https://chat.bevatel.com
 //!   BEVATEL_ACCOUNT_ID, BEVATEL_INBOX_ID, BEVATEL_TEAM_ID   numbers from Bevatel
 //!   BEVATEL_API_TOKEN        access token of the Bevatel user made for the platform
-//!   OMNIROUTE_BASE_URL       OpenAI-compatible model gateway, e.g. https://gateway.example/v1
-//!   OMNIROUTE_API_KEY        its key
-//!   CARD_MODEL               exact model id from the gateway's /v1/models (must read images)
 //!   PUBLIC_URL               the platform's public address, for links in replies
+//!   CARD_READER              what reads the card photos: omniroute (the default) or internal
+//!   With CARD_READER=omniroute (decision #26):
+//!     OMNIROUTE_BASE_URL     OpenAI-compatible model gateway, e.g. https://gateway.example/v1
+//!     OMNIROUTE_API_KEY      its key
+//!     CARD_MODEL             exact model id from the gateway's /v1/models (must read images)
+//!   With CARD_READER=internal (decision #34; the photo is read on this server, sent nowhere):
+//!     CARD_OCR_MODELS        folder of the PaddleOCR models (see src/card_reader.rs)
+//!     ORT_DYLIB_PATH         Microsoft's ONNX Runtime library (libonnxruntime.so / onnxruntime.dll)
 //!   Optional: CARD_JSON_SCHEMA=0 (model refuses response_format), BEVATEL_CLOSE_WHEN_DONE=0
 //!   (keep the conversation open after «1» or «2»).
 //! Flags:
@@ -30,11 +35,17 @@
 //!                     (or of every active user with an email), with no change asked at sign-in;
 //!                     their sessions end. Then it stops. Example:
 //!                       printf '%s\n' 'the-password' | smart_directory --set-password all
+//!   --read-cards <folder>
+//!                     reads every card photo in the folder with the internal reader
+//!                     (CARD_OCR_MODELS, ORT_DYLIB_PATH) and the database's lists, writes
+//!                     readings.xlsx there and, with truth.xlsx (the correct values), prints the
+//!                     share of fields read correctly and the time per photo. Then it stops.
 
 mod api;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
+mod card_reader;
 #[cfg(test)]
 mod test_util;
 #[cfg(test)]
@@ -59,6 +70,7 @@ async fn main() {
     let admin = args.iter().position(|a| a == "--admin").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let set_password =
         args.iter().position(|a| a == "--set-password").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let read_cards = args.iter().position(|a| a == "--read-cards").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let bind = env("BIND", &format!("127.0.0.1:{}", env("PORT", "8080")));
     let db_path = PathBuf::from(env("DB_PATH", "data/directory.db"));
     let backup_dir = PathBuf::from(env("BACKUP_DIR", "data/backups"));
@@ -120,6 +132,23 @@ async fn main() {
         return;
     }
 
+    if let Some(folder) = read_cards {
+        let result = card_reader::Settings::from_lookup(|k| std::env::var(k).ok())
+            .and_then(|s| card_reader::Reader::load(&s))
+            .and_then(|reader| {
+                let lists = whatsapp::lists(&conn).map_err(|e| format!("database: {e}"))?;
+                card_reader::measure(&reader, &lists, std::path::Path::new(&folder))
+            });
+        match result {
+            Ok(report) => print!("{report}"),
+            Err(e) => {
+                eprintln!("--read-cards failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if demo {
         match auth::demo_sign_ins(&mut conn) {
             Ok(list) if !list.is_empty() => {
@@ -156,7 +185,7 @@ async fn main() {
         Ok(None) => None,
         Ok(Some(cfg)) => match whatsapp::Wa::new(db.clone(), cfg) {
             Ok(wa) => {
-                println!("WhatsApp cards: on (webhook path /api/whatsapp/bevatel/<secret>)");
+                println!("WhatsApp cards: on, {} (webhook path /api/whatsapp/bevatel/<secret>)", wa.reader_name());
                 Some(wa)
             }
             Err(e) => {

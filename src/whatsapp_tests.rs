@@ -15,7 +15,8 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 use crate::test_util::*;
-use crate::whatsapp::{Config, Outcome, Wa};
+use crate::card_reader;
+use crate::whatsapp::{CardReader, Config, Outcome, Wa};
 use crate::{api, db};
 
 const SECRET: &str = "test-secret-0123456789abcdef";
@@ -45,6 +46,8 @@ struct Fake {
     model_calls: Vec<(String, Value)>,
     model_status: u16,
     model_card: Value,
+    /// A real photo to serve instead of PHOTO (for the internal reader).
+    photo: Option<Vec<u8>>,
 }
 
 type F = Arc<Mutex<Fake>>;
@@ -103,7 +106,7 @@ async fn fake_photo(State(f): State<F>) -> (StatusCode, Vec<u8>) {
         f.photo_failures_left -= 1;
         return (StatusCode::NOT_FOUND, vec![]);
     }
-    (StatusCode::OK, PHOTO.to_vec())
+    (StatusCode::OK, f.photo.clone().unwrap_or_else(|| PHOTO.to_vec()))
 }
 
 async fn fake_model(State(f): State<F>, h: HeaderMap, Json(b): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -151,6 +154,11 @@ fn good_card() -> Value {
 }
 
 async fn wa_setup() -> W {
+    wa_setup_with(None).await
+}
+
+/// With `internal`, the internal card reader reads the photos instead of the fake gateway.
+async fn wa_setup_with(internal: Option<card_reader::Settings>) -> W {
     let t = setup();
     let fake: F = Arc::new(Mutex::new(Fake { model_status: 200, model_card: good_card(), ..Fake::default() }));
     let base = start_fake(fake.clone()).await;
@@ -161,10 +169,10 @@ async fn wa_setup() -> W {
         inbox_id: INBOX,
         team_id: TEAM,
         bevatel_token: TOKEN.into(),
-        model_url: format!("{base}/v1"),
-        model_key: KEY.into(),
-        model: MODEL.into(),
-        json_schema: true,
+        reader: match internal {
+            Some(s) => CardReader::Internal(s),
+            None => CardReader::OmniRoute { url: format!("{base}/v1"), key: KEY.into(), model: MODEL.into(), json_schema: true },
+        },
         public_url: "https://directory.example".into(),
         close_when_done: true,
     };
@@ -270,6 +278,36 @@ async fn a_card_from_a_registered_mobile_becomes_a_draft_of_its_sender() {
     assert_eq!(w.wa.handle(event(101, 1001, TEAM)).await, Outcome::AlreadyHandled);
     assert_eq!((w.model_calls(), w.sent().len()), (1, 1));
     assert_eq!(one::<i64>(&w.t, "SELECT count(*) FROM entries WHERE source = 'whatsapp'"), 1);
+}
+
+// W11 (on demand) -----------------------------------------------------------------------------
+// The internal reader (decision #34) in the whole flow. It needs the models, ONNX Runtime and the
+// fake cards, so it runs only when asked:
+//   python tools/make_fake_cards.py target/fake-cards
+//   CARD_OCR_MODELS=<models folder> ORT_DYLIB_PATH=<onnxruntime library> cargo test --release -- --ignored internal_reader
+
+#[tokio::test]
+#[ignore = "needs CARD_OCR_MODELS, ORT_DYLIB_PATH and target/fake-cards"]
+async fn the_internal_reader_reads_a_card_into_a_draft_without_any_model_call() {
+    let settings = card_reader::Settings::from_lookup(|k| std::env::var(k).ok()).expect("set CARD_OCR_MODELS and ORT_DYLIB_PATH");
+    let photo = std::fs::read("target/fake-cards/card03.jpg").expect("run tools/make_fake_cards.py target/fake-cards first");
+    let w = wa_setup_with(Some(settings)).await;
+    w.fake.lock().unwrap().photo = Some(photo);
+    w.conversation(101, USER_PHONE, TEAM);
+    let id = w.card(101, 1001).await;
+
+    let (entity, title, mobile, email): (String, String, String, String) = db::lock(&w.t.db)
+        .query_row(&format!("SELECT entity, title, mobile, email FROM entries WHERE id = {id}"), [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(entity, "شركة الطاقة التجريبية");
+    assert_eq!(title, "الرئيس التنفيذي");
+    assert_eq!(mobile, "0561234503");
+    assert_eq!(email, "f.aldossary@example.com");
+    assert_eq!(w.model_calls(), 0, "the internal reader must not call the gateway");
+    let (_, reply) = &w.sent()[0];
+    assert!(reply.contains("فيصل محمد الدوسري") && reply.contains("Faisal Mohammed Aldossary"), "{reply}");
 }
 
 // W3 ------------------------------------------------------------------------------------------

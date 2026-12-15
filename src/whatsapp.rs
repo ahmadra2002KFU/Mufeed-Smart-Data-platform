@@ -11,9 +11,11 @@
 //! 2. The conversation and the message are read back from Bevatel's API with our token.
 //! 3. The sender's number must be the mobile of an active platform user. Any other number gets
 //!    nothing: no reply, no stored data, no model call (the reworded acceptance criterion).
-//! 4. A photo is read by the model (OmniRoute, an OpenAI-compatible gateway; decision #26) and
-//!    saved as a draft entry of the sender (source `whatsapp`), checked like an Excel row. The
-//!    reply lists what was read: «1» sends it for approval, «2» cancels it, a link corrects it.
+//! 4. A photo is read by the reader chosen with `CARD_READER`: OmniRoute, an OpenAI-compatible
+//!    gateway (decision #26, the default), or the internal reader on this server, which sends the
+//!    photo nowhere (decision #34, src/card_reader.rs). It is saved as a draft entry of the sender
+//!    (source `whatsapp`), checked like an Excel row. The reply lists what was read: «1» sends it
+//!    for approval, «2» cancels it, a link corrects it.
 //!
 //! Settings are environment variables (none of them in the code); see `Config::from_env`.
 
@@ -33,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::auth::{self, Perm};
+use crate::card_reader;
 use crate::db::{ApiError, Db, lock, write};
 use crate::rows::{self, InRow};
 use crate::text;
@@ -57,18 +60,30 @@ pub struct Config {
     pub team_id: i64,
     /// Access token of the Bevatel user made for the platform.
     pub bevatel_token: String,
-    /// OpenAI-compatible base address, for example https://gateway.example/v1.
-    pub model_url: String,
-    pub model_key: String,
-    /// Exact model id from the gateway's /v1/models list; it must accept images.
-    pub model: String,
-    /// Ask for the answer as a JSON schema (`response_format`); off for a model that refuses it.
-    pub json_schema: bool,
+    /// What reads the card photos.
+    pub reader: CardReader,
     /// The platform's public address, for the correction link in replies.
     pub public_url: String,
     /// After «1» or «2»: take the conversation off the team and resolve it, so the sender's next
     /// message reaches the IT menu again.
     pub close_when_done: bool,
+}
+
+/// The card reader (`CARD_READER`).
+#[derive(Clone, Debug)]
+pub enum CardReader {
+    /// `omniroute` (the default): OmniRoute, an OpenAI-compatible gateway (decisions #26, #27).
+    OmniRoute {
+        /// Base address, for example https://gateway.example/v1.
+        url: String,
+        key: String,
+        /// Exact model id from the gateway's /v1/models list; it must accept images.
+        model: String,
+        /// Ask for the answer as a JSON schema (`response_format`); off for a model that refuses it.
+        json_schema: bool,
+    },
+    /// `internal`: the reader on this server (decision #34).
+    Internal(card_reader::Settings),
 }
 
 /// Required settings (variable names). All or none: none turns the feature off.
@@ -79,11 +94,11 @@ const REQUIRED: &[&str] = &[
     "BEVATEL_INBOX_ID",
     "BEVATEL_TEAM_ID",
     "BEVATEL_API_TOKEN",
-    "OMNIROUTE_BASE_URL",
-    "OMNIROUTE_API_KEY",
-    "CARD_MODEL",
     "PUBLIC_URL",
 ];
+/// Also required with each reader.
+const OMNIROUTE: &[&str] = &["OMNIROUTE_BASE_URL", "OMNIROUTE_API_KEY", "CARD_MODEL"];
+const INTERNAL: &[&str] = &["CARD_OCR_MODELS", "ORT_DYLIB_PATH"];
 
 impl Config {
     /// Ok(None) when no WhatsApp setting is present (the feature is off). An error lists the
@@ -94,8 +109,15 @@ impl Config {
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Config>, String> {
         let value = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let missing: Vec<&str> = REQUIRED.iter().copied().filter(|k| value(k).is_none()).collect();
-        if missing.len() == REQUIRED.len() {
+        let chosen = value("CARD_READER");
+        let engine = match chosen.as_deref().unwrap_or("omniroute") {
+            "omniroute" => OMNIROUTE,
+            "internal" => INTERNAL,
+            _ => return Err("CARD_READER must be omniroute or internal".into()),
+        };
+        let required: Vec<&str> = REQUIRED.iter().chain(engine).copied().collect();
+        let missing: Vec<&str> = required.iter().copied().filter(|k| value(k).is_none()).collect();
+        if missing.len() == required.len() && chosen.is_none() {
             return Ok(None);
         }
         if !missing.is_empty() {
@@ -124,10 +146,16 @@ impl Config {
             inbox_id: number("BEVATEL_INBOX_ID")?,
             team_id: number("BEVATEL_TEAM_ID")?,
             bevatel_token: v("BEVATEL_API_TOKEN"),
-            model_url: address("OMNIROUTE_BASE_URL")?,
-            model_key: v("OMNIROUTE_API_KEY"),
-            model: v("CARD_MODEL"),
-            json_schema: flag("CARD_JSON_SCHEMA", true)?,
+            reader: if engine == INTERNAL {
+                CardReader::Internal(card_reader::Settings::from_lookup(&get)?)
+            } else {
+                CardReader::OmniRoute {
+                    url: address("OMNIROUTE_BASE_URL")?,
+                    key: v("OMNIROUTE_API_KEY"),
+                    model: v("CARD_MODEL"),
+                    json_schema: flag("CARD_JSON_SCHEMA", true)?,
+                }
+            },
             public_url: address("PUBLIC_URL")?,
             close_when_done: flag("BEVATEL_CLOSE_WHEN_DONE", true)?,
         }))
@@ -140,6 +168,9 @@ pub struct Wa {
     db: Db,
     cfg: Config,
     http: reqwest::Client,
+    /// The internal reader, loaded once at start-up when it is the chosen reader. One photo at a
+    /// time: cards come one by one, and the models use every core for a fraction of a second.
+    internal: Option<Arc<Mutex<card_reader::Reader>>>,
     /// One message at a time per conversation, so «1» cannot overtake the card it confirms.
     locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     /// Wait between attempts to download a photo (it may be stored just after the notification).
@@ -153,7 +184,21 @@ impl Wa {
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| format!("HTTP client: {e}"))?;
-        Ok(Arc::new(Wa { db, cfg, http, locks: Mutex::new(HashMap::new()), retry_delay: Duration::from_secs(2) }))
+        let internal = match &cfg.reader {
+            CardReader::Internal(s) => Some(Arc::new(Mutex::new(card_reader::Reader::load(s)?))),
+            CardReader::OmniRoute { .. } => None,
+        };
+        Ok(Arc::new(Wa { db, cfg, http, internal, locks: Mutex::new(HashMap::new()), retry_delay: Duration::from_secs(2) }))
+    }
+}
+
+impl Wa {
+    /// For the start-up line: which reader reads the cards.
+    pub fn reader_name(&self) -> &'static str {
+        match self.cfg.reader {
+            CardReader::OmniRoute { .. } => "cards read by OmniRoute",
+            CardReader::Internal(_) => "cards read by the internal reader on this server",
+        }
     }
 }
 
@@ -348,7 +393,7 @@ impl Wa {
             return Ok(Outcome::CardFailed);
         };
         let lists = self.lists()?;
-        let card = match self.read_card(&photo, kind, &lists).await {
+        let card = match self.read_card(&photo, kind, lists).await {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("whatsapp: reading failed: {e}");
@@ -569,27 +614,46 @@ impl Wa {
         }
     }
 
-    // ---- reading the card (OmniRoute, OpenAI-compatible Chat Completions) ---------------------
+    // ---- reading the card -------------------------------------------------------------------
 
     fn lists(&self) -> Result<Lists, String> {
-        let c = lock(&self.db);
-        let query = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
-            c.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-        };
-        let lists = (|| -> rusqlite::Result<Lists> {
-            Ok(Lists {
-                entities: query("SELECT name, aliases FROM entities WHERE status = 'active' ORDER BY name")?,
-                sectors: query("SELECT name, '' FROM sectors ORDER BY sort_order")?.into_iter().map(|(n, _)| n).collect(),
-                titles: query("SELECT name, '' FROM job_titles WHERE active = 1 ORDER BY sort_order")?.into_iter().map(|(n, _)| n).collect(),
-            })
-        })();
-        lists.map_err(|e| format!("database: {e}"))
+        lists(&lock(&self.db)).map_err(|e| format!("database: {e}"))
     }
 
-    async fn read_card(&self, photo: &[u8], kind: &str, lists: &Lists) -> Result<Card, String> {
+    async fn read_card(&self, photo: &[u8], kind: &str, lists: Lists) -> Result<Card, String> {
+        match (&self.cfg.reader, &self.internal) {
+            (CardReader::OmniRoute { url, key, model, json_schema }, _) => {
+                self.read_with_omniroute(photo, kind, &lists, url, key, model, *json_schema).await
+            }
+            (CardReader::Internal(_), Some(reader)) => {
+                // The models take the processor for a fraction of a second: off the async threads.
+                let (reader, photo) = (reader.clone(), photo.to_vec());
+                tokio::task::spawn_blocking(move || {
+                    let reader = reader.lock().map_err(|_| "internal reader: a previous reading failed".to_string())?;
+                    reader.read(&photo, &lists)
+                })
+                .await
+                .map_err(|e| format!("internal reader: {e}"))?
+            }
+            (CardReader::Internal(_), None) => Err("internal reader: not loaded".into()),
+        }
+    }
+
+    /// OmniRoute: OpenAI-compatible Chat Completions with the photo.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_with_omniroute(
+        &self,
+        photo: &[u8],
+        kind: &str,
+        lists: &Lists,
+        url: &str,
+        key: &str,
+        model: &str,
+        json_schema: bool,
+    ) -> Result<Card, String> {
         let image = format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(photo));
         let mut body = json!({
-            "model": self.cfg.model,
+            "model": model,
             "stream": false,
             "messages": [
                 { "role": "system", "content": INSTRUCTIONS },
@@ -599,7 +663,7 @@ impl Wa {
                 ] }
             ]
         });
-        if self.cfg.json_schema {
+        if json_schema {
             body["response_format"] = json!({
                 "type": "json_schema",
                 "json_schema": { "name": "business_card", "strict": true, "schema": card_schema() }
@@ -607,8 +671,8 @@ impl Wa {
         }
         let res = self
             .http
-            .post(format!("{}/chat/completions", self.cfg.model_url))
-            .bearer_auth(&self.cfg.model_key)
+            .post(format!("{url}/chat/completions"))
+            .bearer_auth(key)
             .json(&body)
             .send()
             .await
@@ -623,6 +687,19 @@ impl Wa {
         let content = answer["choices"][0]["message"]["content"].as_str().unwrap_or_default();
         parse_card(content)
     }
+}
+
+/// The platform's lists the readers match against: active entities (with their other names),
+/// sectors and active job titles.
+pub(crate) fn lists(c: &rusqlite::Connection) -> rusqlite::Result<Lists> {
+    let query = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
+        c.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    };
+    Ok(Lists {
+        entities: query("SELECT name, aliases FROM entities WHERE status = 'active' ORDER BY name")?,
+        sectors: query("SELECT name, '' FROM sectors ORDER BY sort_order")?.into_iter().map(|(n, _)| n).collect(),
+        titles: query("SELECT name, '' FROM job_titles WHERE active = 1 ORDER BY sort_order")?.into_iter().map(|(n, _)| n).collect(),
+    })
 }
 
 /// Inserts one handled message (and the card photo) in the current transaction.
@@ -694,10 +771,10 @@ fn image_type(b: &[u8]) -> Option<&'static str> {
 }
 
 /// The lists the model chooses from, so its answer matches the platform's names.
-struct Lists {
-    entities: Vec<(String, String)>, // name, other names
-    sectors: Vec<String>,
-    titles: Vec<String>,
+pub(crate) struct Lists {
+    pub(crate) entities: Vec<(String, String)>, // name, other names
+    pub(crate) sectors: Vec<String>,
+    pub(crate) titles: Vec<String>,
 }
 
 impl Lists {
@@ -752,18 +829,19 @@ fn card_schema() -> Value {
     })
 }
 
+/// What a reader found on a card (OmniRoute's JSON answer, or the internal reader).
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
-struct Card {
-    is_business_card: bool,
-    name_ar: String,
-    name_en: String,
-    entity: String,
-    sector: String,
-    department: String,
-    title: String,
-    mobile: String,
-    email: String,
+pub(crate) struct Card {
+    pub(crate) is_business_card: bool,
+    pub(crate) name_ar: String,
+    pub(crate) name_en: String,
+    pub(crate) entity: String,
+    pub(crate) sector: String,
+    pub(crate) department: String,
+    pub(crate) title: String,
+    pub(crate) mobile: String,
+    pub(crate) email: String,
 }
 
 impl Card {
@@ -837,7 +915,8 @@ mod tests {
                     "WHATSAPP_WEBHOOK_SECRET" => secret.to_string(),
                     "BEVATEL_URL" | "OMNIROUTE_BASE_URL" | "PUBLIC_URL" => "https://example.com/".to_string(),
                     "BEVATEL_ACCOUNT_ID" | "BEVATEL_INBOX_ID" | "BEVATEL_TEAM_ID" => "7".to_string(),
-                    "CARD_JSON_SCHEMA" | "BEVATEL_CLOSE_WHEN_DONE" => return None,
+                    // Not set: CARD_READER (so OmniRoute, the default) and the optional flags.
+                    "CARD_READER" | "CARD_JSON_SCHEMA" | "BEVATEL_CLOSE_WHEN_DONE" => return None,
                     _ => "value".to_string(),
                 })
             }
@@ -846,6 +925,32 @@ mod tests {
         assert!(!short.contains("short-secret"), "{short}");
         let cfg = Config::from_lookup(full("0123456789abcdefghijklmn")).unwrap().unwrap();
         assert_eq!(cfg.bevatel_url, "https://example.com");
-        assert!(cfg.json_schema && cfg.close_when_done);
+        assert!(cfg.close_when_done);
+        assert!(matches!(cfg.reader, CardReader::OmniRoute { json_schema: true, ref url, .. } if url == "https://example.com"));
+    }
+
+    #[test]
+    fn the_internal_reader_needs_its_own_settings_not_omniroute() {
+        let with = |reader: &'static str, extra: &'static [&'static str]| {
+            move |k: &str| -> Option<String> {
+                Some(match k {
+                    "CARD_READER" => reader.to_string(),
+                    "WHATSAPP_WEBHOOK_SECRET" => "0123456789abcdefghijklmn".to_string(),
+                    "BEVATEL_URL" | "PUBLIC_URL" => "https://example.com".to_string(),
+                    "BEVATEL_ACCOUNT_ID" | "BEVATEL_INBOX_ID" | "BEVATEL_TEAM_ID" => "7".to_string(),
+                    "BEVATEL_API_TOKEN" => "value".to_string(),
+                    k if extra.contains(&k) => "/models".to_string(),
+                    _ => return None,
+                })
+            }
+        };
+        let missing = Config::from_lookup(with("internal", &[])).unwrap_err();
+        assert!(missing.contains("CARD_OCR_MODELS") && missing.contains("ORT_DYLIB_PATH") && !missing.contains("OMNIROUTE"), "{missing}");
+        let cfg = Config::from_lookup(with("internal", &["CARD_OCR_MODELS", "ORT_DYLIB_PATH"])).unwrap().unwrap();
+        assert!(matches!(cfg.reader, CardReader::Internal(ref s) if s.models.to_str() == Some("/models")));
+        // OmniRoute stays the reader when CARD_READER is not set, and needs its own settings.
+        let omni = Config::from_lookup(with("", &[])).unwrap_err();
+        assert!(omni.contains("OMNIROUTE_BASE_URL") && !omni.contains("CARD_OCR_MODELS"), "{omni}");
+        assert!(Config::from_lookup(with("tesseract", &[])).unwrap_err().contains("CARD_READER"));
     }
 }
