@@ -35,6 +35,12 @@
 //!                     (or of every active user with an email), with no change asked at sign-in;
 //!                     their sessions end. Then it stops. Example:
 //!                       printf '%s\n' 'the-password' | smart_directory --set-password all
+//!   --demo-data <email>
+//!                     adds the larger made-up test data set (demo/data.json: entities, people,
+//!                     consultants and their links) in the name of that user, who must be allowed
+//!                     to add people and manage consultants. It goes through the same checks as
+//!                     the pages, works on a database that already has data, and adds only what is
+//!                     missing when run again (see src/demo.rs). Then it stops.
 //!   --read-cards <folder>
 //!                     reads every card photo in the folder with the internal reader
 //!                     (CARD_OCR_MODELS, ORT_DYLIB_PATH) and the database's lists, writes
@@ -51,6 +57,7 @@ mod test_util;
 #[cfg(test)]
 mod workflow_tests;
 mod db;
+mod demo;
 mod rows;
 mod text;
 mod whatsapp;
@@ -70,6 +77,7 @@ async fn main() {
     let admin = args.iter().position(|a| a == "--admin").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let set_password =
         args.iter().position(|a| a == "--set-password").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let demo_data = args.iter().position(|a| a == "--demo-data").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let read_cards = args.iter().position(|a| a == "--read-cards").map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let bind = env("BIND", &format!("127.0.0.1:{}", env("PORT", "8080")));
     let db_path = PathBuf::from(env("DB_PATH", "data/directory.db"));
@@ -126,6 +134,17 @@ async fn main() {
             }
             Err(e) => {
                 eprintln!("--set-password failed: {}", e.1);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(email) = demo_data {
+        match demo::add(&mut conn, &email) {
+            Ok(added) => print!("Test data added in the name of {}:\n{added}", email.trim()),
+            Err(e) => {
+                eprintln!("--demo-data failed: {}", e.1);
                 std::process::exit(1);
             }
         }

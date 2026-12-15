@@ -656,16 +656,63 @@ struct ConsultantBody {
     contract_ref: String,
 }
 
+/// Registers a consultant. The rules of the consultants page, kept in one place: the test data
+/// command (src/demo.rs) adds its consultants through the same three functions.
+pub fn add_consultant(c: &Connection, name: &str, contract_ref: &str) -> Result<i64, ApiError> {
+    let name = consultant_text("name", name)?;
+    let contract = consultant_text("contract_ref", contract_ref)?;
+    ensure_unique_contract(c, &contract, 0)?;
+    c.execute("INSERT INTO consultants (name, contract_ref) VALUES (?1, ?2)", params![name, contract])?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Sets a consultant's name, contract reference or status.
+pub fn set_consultant(c: &Connection, id: i64, field: &str, raw: &str) -> Result<(), ApiError> {
+    let value = consultant_text(field, raw)?; // also refuses any other field
+    if field == "contract_ref" {
+        ensure_unique_contract(c, &value, id)?;
+    }
+    let n = c.execute(&format!("UPDATE consultants SET {field} = ?1 WHERE id = ?2"), params![value, id])?;
+    if n == 0 {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
+/// Links an active consultant to an active person, once.
+pub fn link_consultant_to(c: &Connection, person_id: i64, consultant_id: i64, actor: Option<i64>) -> Result<(), ApiError> {
+    if person_status(c, person_id)? != "active" {
+        return Err(bad("لا يمكن ربط مستشار بشخص مؤرشف"));
+    }
+    let status: Option<String> =
+        c.query_row("SELECT status FROM consultants WHERE id = ?1", [consultant_id], |r| r.get(0)).optional()?;
+    match status.as_deref() {
+        None => return Err(not_found()),
+        Some("active") => {}
+        Some(_) => return Err(bad("هذا المستشار غير نشط (انتهى عقده)؛ لا يُربط")),
+    }
+    if has_open_link(c, consultant_id, person_id)? {
+        return Err(bad("هذا المستشار مرتبط بهذا الشخص مسبقًا"));
+    }
+    c.execute(
+        "INSERT INTO consultant_links (consultant_id, person_id, linked_by) VALUES (?1, ?2, ?3)",
+        params![consultant_id, person_id, actor],
+    )?;
+    Ok(())
+}
+
+pub fn has_open_link(c: &Connection, consultant_id: i64, person_id: i64) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT count(*) > 0 FROM consultant_links WHERE consultant_id = ?1 AND person_id = ?2 AND unlinked_at IS NULL",
+        params![consultant_id, person_id],
+        |r| r.get(0),
+    )
+}
+
 async fn create_consultant(user: User, State(db): State<Db>, Json(b): Json<ConsultantBody>) -> Res {
     user.need(Perm::ManageConsultants)?;
-    let name = consultant_text("name", &b.name)?;
-    let contract = consultant_text("contract_ref", &b.contract_ref)?;
     let mut c = lock(&db);
-    let id = write(&mut c, Some(user.id), "consultants", |tx, _| {
-        ensure_unique_contract(tx, &contract, 0)?;
-        tx.execute("INSERT INTO consultants (name, contract_ref) VALUES (?1, ?2)", params![name, contract])?;
-        Ok(tx.last_insert_rowid())
-    })?;
+    let id = write(&mut c, Some(user.id), "consultants", |tx, _| add_consultant(tx, &b.name, &b.contract_ref))?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -673,18 +720,8 @@ async fn create_consultant(user: User, State(db): State<Db>, Json(b): Json<Consu
 /// links, which stop counting (assumption 9) and can no longer be added.
 async fn patch_consultant(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<FieldValue>) -> Res {
     user.need(Perm::ManageConsultants)?;
-    let value = consultant_text(&b.field, &value_text(&b.value))?;
     let mut c = lock(&db);
-    write(&mut c, Some(user.id), "consultants", |tx, _| {
-        if b.field == "contract_ref" {
-            ensure_unique_contract(tx, &value, id)?;
-        }
-        let n = tx.execute(&format!("UPDATE consultants SET {} = ?1 WHERE id = ?2", b.field), params![value, id])?;
-        if n == 0 {
-            return Err(not_found());
-        }
-        Ok(())
-    })?;
+    write(&mut c, Some(user.id), "consultants", |tx, _| set_consultant(tx, id, &b.field, &value_text(&b.value)))?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -696,32 +733,7 @@ struct LinkBody {
 async fn link_consultant(user: User, State(db): State<Db>, Path(id): Path<i64>, Json(b): Json<LinkBody>) -> Res {
     user.need(Perm::ManageConsultants)?;
     let mut c = lock(&db);
-    write(&mut c, Some(user.id), "consultants", |tx, actor| {
-        if person_status(tx, id)? != "active" {
-            return Err(bad("لا يمكن ربط مستشار بشخص مؤرشف"));
-        }
-        let status: Option<String> = tx
-            .query_row("SELECT status FROM consultants WHERE id = ?1", [b.consultant_id], |r| r.get(0))
-            .optional()?;
-        match status.as_deref() {
-            None => return Err(not_found()),
-            Some("active") => {}
-            Some(_) => return Err(bad("هذا المستشار غير نشط (انتهى عقده)؛ لا يُربط")),
-        }
-        let open: bool = tx.query_row(
-            "SELECT count(*) > 0 FROM consultant_links WHERE consultant_id = ?1 AND person_id = ?2 AND unlinked_at IS NULL",
-            params![b.consultant_id, id],
-            |r| r.get(0),
-        )?;
-        if open {
-            return Err(bad("هذا المستشار مرتبط بهذا الشخص مسبقًا"));
-        }
-        tx.execute(
-            "INSERT INTO consultant_links (consultant_id, person_id, linked_by) VALUES (?1, ?2, ?3)",
-            params![b.consultant_id, id, actor],
-        )?;
-        Ok(())
-    })?;
+    write(&mut c, Some(user.id), "consultants", |tx, actor| link_consultant_to(tx, id, b.consultant_id, actor))?;
     Ok(Json(json!({ "ok": true })))
 }
 
