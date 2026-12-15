@@ -4,8 +4,22 @@
     {
       "name": "smart-directory",
       "runtimeExecutable": "cargo",
-      "runtimeArgs": ["run", "--", "--demo"],
+      "runtimeArgs": [
+        "run",
+        "--",
+        "--demo"
+      ],
       "port": 8090
+    },
+    {
+      "name": "smart-directory-ui-test",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:PORT='8091'; $env:DB_PATH='target/ui-test/directory.db'; $env:BACKUP_DIR='target/ui-test/backups'; ./target/release/smart_directory.exe --demo"
+      ],
+      "port": 8091
     }
   ]
 }
